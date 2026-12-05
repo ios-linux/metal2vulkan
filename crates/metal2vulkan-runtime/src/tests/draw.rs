@@ -1721,6 +1721,93 @@ pub(crate) mod on_device {
         });
     }
 
+    /// Repeated setters on white triangles, with a static bind between dynamic draws.
+    #[cfg(all(feature = "experimental-gpu-tests", m2v_cpu_icd))]
+    #[test]
+    fn every_device_elides_repeated_blend_color() {
+        use metal2vulkan::metal::BlendFactor;
+
+        let library = examples().expect("the runtime examples fixture");
+        let plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        let mut tinted = plain.clone();
+        let attachment = tinted.color_attachments[0].as_mut().expect("color zero");
+        attachment.blending_enabled = true;
+        attachment.source_rgb_blend_factor = BlendFactor::BlendColor;
+        each_device("repeated_blend_color", |name, _, device| {
+            let plain = state(name, &device, &plain);
+            let tinted = state(name, &device, &tinted);
+            let mut buffers = Buffers::new(&device);
+            let (positions, colors) = vertices(&device, &mut buffers);
+            let queue = device.new_command_queue(2).expect("a queue");
+            let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
+            let render = |force_dirty: bool| {
+                let color = target(
+                    &device,
+                    PixelFormat::RGBA8Unorm,
+                    TextureUsage::RENDER_TARGET,
+                );
+                let cb = queue.command_buffer().expect("a command buffer");
+                let mut pass = pass(&color, None);
+                let mut commands = 0usize;
+                for y in [0u32, SIDE / 2] {
+                    let mut encoder = cb.render_command_encoder(&pass).expect("a render encoder");
+                    draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
+                    draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
+                    for x in 0u32..SIDE {
+                        let pipeline = if x == 2 { &plain } else { &tinted };
+                        draw(encoder.set_render_pipeline_state(pipeline));
+                        if force_dirty {
+                            // Restore the old setter's unconditional dirty bit with an
+                            // intervening value that no draw consumes.
+                            encoder.set_blend_color(1.0, 0.0, 0.0, 1.0);
+                        }
+                        let red = if x >= 4 { -0.0f32 } else { 0.0f32 };
+                        let (green, blue) = if (x < 5) == (y == 0) {
+                            (1.0f32, 0.0f32)
+                        } else {
+                            (0.0f32, 1.0f32)
+                        };
+                        encoder.set_blend_color(red, green, blue, 1.0);
+                        encoder.set_scissor_rect(ScissorRect {
+                            x: u64::from(x),
+                            y: u64::from(y),
+                            width: 1,
+                            height: u64::from(SIDE / 2),
+                        });
+                        draw(encoder.draw_primitives(PrimitiveType::Triangle, 6, 3, 1, 0));
+                        let counts = if force_dirty {
+                            [1usize, 2, 2, 3, 4, 5, 6, 7]
+                        } else {
+                            [1usize, 1, 1, 2, 3, 4, 4, 4]
+                        };
+                        assert_eq!(
+                            encoder.blend_commands, counts[x as usize],
+                            "{name}: ({x}, {y})"
+                        );
+                    }
+                    commands += encoder.blend_commands;
+                    encoder.end_encoding();
+                    pass.color_attachments[0].load_action = crate::LoadAction::Load;
+                }
+                run(name, &cb);
+                (commands, read(&color, 4))
+            };
+            let (before, reference) = render(true);
+            let (after, pixels) = render(false);
+            assert_eq!((before, after), (14usize, 8usize), "{name}: blend commands");
+            assert_eq!(
+                pixels, reference,
+                "{name}: RGBA bytes against forced emission"
+            );
+            let want = texels(|x, y| match x {
+                2 => WHITE,
+                _ if (x < 5) == (y < SIDE / 2) => GREEN,
+                _ => BLUE,
+            });
+            assert_eq!(pixels, want, "{name}: RGBA bytes");
+        });
+    }
+
     /// A color-masked draw writes stencil on front faces only. A white draw then tests
     /// the low bit in even columns and compares with a zero mask in odd columns.
     #[test]

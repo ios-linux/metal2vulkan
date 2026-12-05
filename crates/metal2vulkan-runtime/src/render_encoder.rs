@@ -1743,8 +1743,11 @@ impl RenderCommandEncoder {
 
     /// `setBlendColorRed:green:blue:alpha:`. Metal's default is zero.
     pub fn set_blend_color(&mut self, red: f32, green: f32, blue: f32, alpha: f32) {
-        self.blend_color = [red, green, blue, alpha];
-        self.dirty |= BLEND;
+        let color = [red, green, blue, alpha];
+        if self.blend_color.map(f32::to_bits) != color.map(f32::to_bits) {
+            self.blend_color = color;
+            self.dirty |= BLEND;
+        }
     }
 
     /// `setAlphaTestReferenceValue:` (Apple SPI, of OpenGL on Metal): the reference a state with
