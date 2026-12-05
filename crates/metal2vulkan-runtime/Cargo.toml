@@ -20,6 +20,7 @@ path = "src/lib.rs"
 
 [features]
 experimental-gpu-tests = []
+surface-diag = []
 
 [dependencies]
 # The Vulkan API. Nothing is linked at build time: the instance opens the loader with `dlopen`.

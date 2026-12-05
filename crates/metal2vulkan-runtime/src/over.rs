@@ -525,6 +525,8 @@ pub(crate) unsafe fn record_side(
         .src_access_mask(A::TRANSFER_WRITE)
         .dst_stage_mask(S::ALL_COMMANDS)
         .dst_access_mask(A::MEMORY_READ | A::MEMORY_WRITE)];
+    #[cfg(feature = "surface-diag")]
+    let surface_diag = counters.surface_diagnostics();
     // SAFETY: the caller's contract; each region lies in its buffer and image, checked at the
     // texture's creation.
     unsafe {
@@ -552,6 +554,11 @@ pub(crate) unsafe fn record_side(
                 ),
             }
             counters.over_copied(copy.bytes, copy.imported, into, copy.class, copy.kind);
+            #[cfg(feature = "surface-diag")]
+            if let (Some(diag), Some(import)) = (surface_diag, copy.diagnostic_import) {
+                let key = crate::surface_diag::Key::copied(copy.kind, import);
+                diag.copied(key, copy.bytes, copy.imported, into);
+            }
         }
         device.cmd_pipeline_barrier2(
             command,
