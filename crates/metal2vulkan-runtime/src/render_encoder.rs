@@ -1044,14 +1044,14 @@ fn begin(
     let first_discard =
         building.overs_before_overwrite(overs(), false, pass.discarded_imported_target())?;
     let opens = building.opens_command_buffer();
-    let command = building.ordered_command()?;
-    // The attachments and resolve textures the pass writes, marked after `ordered_command`, which
+    let command = building.leading_command()?;
+    // The attachments and resolve textures the pass writes, marked after `leading_command`, which
     // may have split the recording at a signal: the marks are the pass's own segment's
     // (`crate::over::ManagedOvers`).
     for texture in (pass.targets().map(|t| &t.texture)).chain(resolves().map(|r| &r.texture)) {
         building.wrote_texture_managed(texture);
     }
-    // Marked after `ordered_command`, as a blit's copy marks it: the host reads a texture over a
+    // Marked after `leading_command`, as a blit's copy marks it: the host reads a texture over a
     // Shared buffer's bytes in the buffer.
     let host_reads = pass.targets().any(|t| t.texture.host_reads())
         || (pass.resolving && pass.resolves().any(|r| r.texture.host_reads()));
@@ -1066,11 +1066,12 @@ fn begin(
     }
     building.overs_after(overs(), false);
     building.count(Metric::Passes);
-    let earlier = [memory_barrier(Reach::Commands)];
-    let mut away: Vec<vk::ImageMemoryBarrier2> = (pass.targets())
-        .filter(|t| t.moves())
-        .map(|t| t.barrier(t.attachment.home, t.layout))
-        .collect();
+    let mut away = building.take_pass_barriers();
+    away.extend(
+        (pass.targets())
+            .filter(|t| t.moves())
+            .map(|t| t.barrier(t.attachment.home, t.layout)),
+    );
     if pass.resolving {
         away.extend(
             (pass.resolves())
@@ -1092,21 +1093,9 @@ fn begin(
     let device = &core.device;
     // A pass that opens its command buffer and moves no attachment needs no first barrier: each
     // earlier command buffer on the queue ended with one that orders it before every later
-    // command.
-    if !(opens && away.is_empty()) {
-        // SAFETY: the command buffer records outside any render pass and keeps each attachment's
-        // texture until it retires; each attachment is in its home layout between commands,
-        // which the barrier moves to the layout the pass names.
-        unsafe {
-            device.cmd_pipeline_barrier2(
-                command,
-                &vk::DependencyInfo::default()
-                    .memory_barriers(&earlier)
-                    .image_memory_barriers(&away),
-            );
-        }
-        building.count(Metric::PassStartBarriers);
-    }
+    // command. Otherwise its first barrier joins any end barrier the last blit left.
+    building.lead(command, &away, !opens, Metric::PassStartBarriers);
+    building.put_pass_barriers(away);
     // A stand-in the pass loads takes the plane's render area, after the barrier that ordered
     // the plane's earlier writes before it, and then moves to the attachment layout: a copy Metal
     // does not make.
@@ -4194,15 +4183,17 @@ impl RenderCommandEncoder {
         let later = [memory_barrier(Reach::Commands)];
         let looped = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
         let moved = &self.moved;
-        let mut back: Vec<vk::ImageMemoryBarrier2> = (self.pass.targets())
-            .filter(|t| t.moves() && !moved.iter().any(|m| m.hazard == t.texture.hazard_id()))
-            .map(|t| t.barrier(t.layout, t.attachment.home))
-            .chain(
-                moved
-                    .iter()
-                    .map(|m| layout_barrier(m.image, m.whole, looped, m.home)),
-            )
-            .collect();
+        let mut back = building.take_pass_barriers();
+        back.extend(
+            (self.pass.targets())
+                .filter(|t| t.moves() && !moved.iter().any(|m| m.hazard == t.texture.hazard_id()))
+                .map(|t| t.barrier(t.layout, t.attachment.home))
+                .chain(
+                    moved
+                        .iter()
+                        .map(|m| layout_barrier(m.image, m.whole, looped, m.home)),
+                ),
+        );
         if self.pass.resolving {
             back.extend(
                 (self.pass.resolves())
@@ -4249,6 +4240,7 @@ impl RenderCommandEncoder {
             }
             building.count(Metric::PassHomeBarriers);
         }
+        building.put_pass_barriers(back);
         // A resolve into a resolve image copies its render area into the buffer's bytes, at the
         // texture's pitch, after the barrier that moved the image home; the barrier that orders
         // the copy before later commands, and their reads of the bytes through the texture's

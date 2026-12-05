@@ -1519,7 +1519,8 @@ mod on_device {
     /// Every `vkCmdPipelineBarrier2` rt records is counted in [`crate::Metrics::barriers`], each
     /// in its cause: textures' moves home in an upload, a replace and a read of a texture's image
     /// through the staging region (each a barrier away from home and one back) and each upload's
-    /// end, all upload barriers; a command buffer's blit between two textures, two blit barriers;
+    /// end, all upload barriers; a command buffer's blit between two textures followed at once by
+    /// a render pass, one blit barrier (its closing barrier joins the pass's start barrier);
     /// a pass that renders a texture whose home is the shader-read layout, its start and its move
     /// home; and the segment's end. Counted against the barrier commands the device's table saw.
     #[test]
@@ -1581,10 +1582,11 @@ mod on_device {
             assert_eq!(read, written, "{name}: the bytes through the copy");
             let after = (device.counters().metrics(), barriers(handle));
             let recorded = after.1 - before.1;
-            // At least: a move home, two for the replace, an upload's end, two for the blit, two
-            // for the pass, the segment's end, two for the read and its upload's end.
+            // At least: a move home, two for the replace, an upload's end, one for the blit (its
+            // closing barrier joined the pass's start), two for the pass, the segment's end, two
+            // for the read and its upload's end.
             assert!(
-                recorded >= 12,
+                recorded >= 11,
                 "{name}: {recorded} barrier commands recorded"
             );
             assert_eq!(
@@ -1605,7 +1607,7 @@ mod on_device {
             assert!(uploads >= 6, "{name}: {uploads} upload barriers");
             assert_eq!(
                 grown,
-                [1, 1, 2, 0, 1, uploads, 0],
+                [1, 1, 1, 0, 1, uploads, 0],
                 "{name}: pass start, pass home, blit, dispatch hazard, segment end, upload, other"
             );
             println!(
