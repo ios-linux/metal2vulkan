@@ -211,3 +211,135 @@ fn discard_load_skips_only_the_full_import() {
         free(mapping);
     });
 }
+
+/// Both blit entry points preserve row padding. A partial write needs the rest of the
+/// destination, and a read earlier in the segment needs the upload even before a whole write.
+#[cfg(m2v_cpu_icd)]
+#[test]
+fn only_a_first_whole_blit_skips_the_import() {
+    const WIDTH: u32 = 64;
+    let format = PixelFormat::RGBA8Unorm;
+    each_device("blit import", |name, _, device| {
+        let (_, alignment) = device.core().imports.host.as_ref().expect("host import");
+        let row = u64::from(WIDTH) * 4;
+        let linear = device
+            .minimum_linear_texture_alignment(format)
+            .expect("alignment");
+        let pitch = row.next_multiple_of(linear) + linear;
+        let len = (pitch * u64::from(SIDE)).next_multiple_of(*alignment);
+        let (pointer, mapping) = host_memory(len, *alignment);
+        let (release, released) = releasing();
+        // SAFETY: the mapping stays live until the imported block releases it below.
+        let (block, _) =
+            unsafe { device.import_host_memory(pointer, len, release) }.expect("import");
+        let backing = device.new_buffer(block.id, 0, len, None).expect("backing");
+        let index = IndexClass::Texture.range().start;
+        device
+            .grant_indices(IndexClass::Texture, index, 1)
+            .expect("texture index");
+        let mut desc = TextureDescriptor::new(TextureType::Type2D, format, WIDTH, SIDE);
+        desc.usage = TextureUsage::RENDER_TARGET;
+        let dest = backing
+            .new_texture(&desc, Some(index), 0, pitch)
+            .expect("target");
+        desc.storage_mode = crate::StorageMode::Shared;
+        let source_image = device.new_texture_for_views(&desc).expect("source image");
+        let queue = device.new_command_queue(4).expect("queue");
+        let mut buffers = Buffers::new(&device);
+        let origin = TexturePlace::default();
+        let layout = crate::BufferLayout {
+            bytes_per_row: row,
+            ..Default::default()
+        };
+        let packed = (row * u64::from(SIDE)) as usize;
+        let snapshot = buffers.of(&device, &vec![0; packed]);
+        let mut expected: Vec<_> = (0..len).map(|at| (at * 7) as u8).collect();
+        for from_image in [false, true] {
+            for (width, prior_read) in [(WIDTH / 2, false), (WIDTH, false), (WIDTH, true)] {
+                let seed = width as u8 + 73 * u8::from(from_image) + u8::from(prior_read);
+                let pattern: Vec<_> = (0..packed).map(|i| (i as u8).wrapping_add(seed)).collect();
+                let source = buffers.of(&device, &pattern);
+                let size = [width, SIDE, 1];
+                let whole = [WIDTH, SIDE, 1];
+                if from_image {
+                    source_image
+                        .replace_region(
+                            crate::Region {
+                                origin: [0; 3],
+                                size: whole,
+                            },
+                            0,
+                            0,
+                            crate::HostBytes::from(pattern.as_slice()),
+                            row,
+                            packed as u64,
+                        )
+                        .expect("source pixels");
+                }
+                if prior_read {
+                    // Change a host byte after the previous submission so its old image cannot
+                    // accidentally satisfy the readback.
+                    expected[0] ^= 0xff;
+                    // SAFETY: the previous submission completed and the mapping is live.
+                    unsafe { pointer.as_ptr().write(expected[0]) };
+                }
+                let before = device.counters().metrics();
+                let cb = queue.command_buffer().expect("command buffer");
+                let mut blit = cb.blit_command_encoder().expect("blit");
+                if prior_read {
+                    blit.copy_from_texture_to_buffer(&dest, origin, whole, &snapshot, layout)
+                        .expect("read destination before overwrite");
+                }
+                if from_image {
+                    blit.copy_from_texture(&source_image, origin, size, &dest, origin)
+                        .expect("copy image");
+                } else {
+                    blit.copy_from_buffer(&source, layout, size, &dest, origin)
+                        .expect("copy buffer");
+                }
+                blit.end_encoding();
+                run(name, &cb);
+                let after = device.counters().metrics();
+                let skipped = width == WIDTH && !prior_read;
+                assert_eq!(
+                    after.over_copy_in_elided - before.over_copy_in_elided,
+                    u64::from(skipped)
+                );
+                assert_eq!(
+                    after.over_copies_imported_in - before.over_copies_imported_in,
+                    u64::from(!skipped)
+                );
+                // SAFETY: both buffers are live, initialized and idle after completion.
+                let saved = unsafe {
+                    std::slice::from_raw_parts(
+                        snapshot.contents().expect("snapshot").as_ptr(),
+                        packed,
+                    )
+                };
+                for y in 0..SIDE as usize {
+                    let dst = y * pitch as usize;
+                    let src = y * row as usize;
+                    if prior_read {
+                        assert_eq!(
+                            &saved[src..src + row as usize],
+                            &expected[dst..dst + row as usize]
+                        );
+                    }
+                    let bytes = width as usize * 4;
+                    expected[dst..dst + bytes].copy_from_slice(&pattern[src..src + bytes]);
+                }
+                // SAFETY: all len bytes of the imported mapping are initialized and idle.
+                let actual = unsafe { std::slice::from_raw_parts(pointer.as_ptr(), len as usize) };
+                assert_eq!(
+                    actual, expected,
+                    "{name}: image={from_image}, width={width}, prior={prior_read}"
+                );
+            }
+        }
+        drop((dest, backing, block, queue));
+        wait_until(&device, "host import release", || {
+            released.load(Ordering::SeqCst)
+        });
+        free(mapping);
+    });
+}

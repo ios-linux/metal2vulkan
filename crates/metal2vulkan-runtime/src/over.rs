@@ -388,7 +388,7 @@ impl Overs {
     }
 
     /// Cancels only the leading upload (`leans = false`) for `texture` in this segment after a
-    /// full-subresource discard or clear load has been recorded as the segment's first use of `texture`.
+    /// full overwrite or discard load has been recorded as the segment's first use of `texture`.
     /// Returns true if a pending leading upload was actually cancelled.
     pub(crate) fn cancel_first_discard_lean(&mut self, texture: u32) -> bool {
         if let Some(used) = self.used.iter_mut().rev().find(|u| u.texture == texture) {

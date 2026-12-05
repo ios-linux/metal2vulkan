@@ -245,7 +245,12 @@ impl BlitCommandEncoder {
             (Reached::Texture(source.object()), Access::Read),
             (Reached::Texture(destination.object()), Access::ReadWrite),
         ];
-        building.overs_before(overs, false)?;
+        let overwrite = if source.image() != destination.image() {
+            overwritten_import(destination, copy.to, copy.aspect, copy.slabs)
+        } else {
+            None
+        };
+        let first = building.overs_before_overwrite(overs, false, overwrite)?;
         let command = building.ordered_command()?;
         // Marked after `ordered_command`, as in `buffer_copy`: the host reads a texture over a
         // Shared buffer's bytes in the buffer.
@@ -316,6 +321,9 @@ impl BlitCommandEncoder {
                 );
             }
             close(core, command, back);
+        }
+        if let Some(id) = first {
+            building.cancel_first_discard_lean(id);
         }
         building.count(Metric::BlitBarriers);
         building.count(Metric::BlitBarriers);
@@ -626,7 +634,11 @@ impl BlitCommandEncoder {
                 (Reached::Buffer(buffer.span()), Access::ReadWrite),
             ],
         };
-        building.overs_before(overs, false)?;
+        let overwrite = match (into_image, copies) {
+            (true, [copy]) => overwritten_import(texture, copy.placed, copy.unit.aspect, copy.slabs),
+            _ => None,
+        };
+        let first = building.overs_before_overwrite(overs, false, overwrite)?;
         let command = building.ordered_command()?;
         building.overs_after(overs, false);
         // Marked after `ordered_command`, which may have split the recording at a signal: the
@@ -721,6 +733,9 @@ impl BlitCommandEncoder {
                 }
             }
             close(core, command, back);
+        }
+        if let Some(id) = first {
+            building.cancel_first_discard_lean(id);
         }
         building.count(Metric::BlitBarriers);
         building.count(Metric::BlitBarriers);
@@ -1272,6 +1287,42 @@ unsafe fn close(core: &Core, command: vk::CommandBuffer, back: &[vk::ImageMemory
     unsafe { core.device.cmd_pipeline_barrier2(command, &dependency) };
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     core.counters.closed(dependency.memory_barrier_count);
+}
+
+/// The leading upload of a copied import supplies only the texels in its image region. A
+/// checked blit that writes exactly those texels in one slab replaces every byte it supplies.
+fn overwritten_import(
+    texture: &Texture,
+    placed: Placed,
+    aspect: vk::ImageAspectFlags,
+    slabs: Option<Slabs>,
+) -> Option<u32> {
+    if !texture.copied_shared() {
+        return None;
+    }
+    let (_, upload) = texture.copied_over()?;
+    (upload.imported
+        && !upload.exported
+        && upload.image == texture.image()
+        && covers_upload(placed, aspect, slabs, &upload.region))
+    .then(|| texture.id())
+}
+
+pub(crate) fn covers_upload(
+    placed: Placed,
+    aspect: vk::ImageAspectFlags,
+    slabs: Option<Slabs>,
+    upload: &vk::BufferImageCopy,
+) -> bool {
+    let layers = upload.image_subresource;
+    matches!(slabs, Some(Slabs::Across { axis, thickness, .. }) if thickness >= placed.size[axis])
+        && aspect == vk::ImageAspectFlags::COLOR
+        && aspect == layers.aspect_mask
+        && placed.level == layers.mip_level
+        && placed.layer == layers.base_array_layer
+        && layers.layer_count == 1
+        && placed.offset() == upload.image_offset
+        && placed.extent() == upload.image_extent
 }
 
 /// One texture of a copy: its descriptor, its image's format, the unit its copies move, where it

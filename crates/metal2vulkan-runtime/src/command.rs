@@ -1823,21 +1823,13 @@ impl Building {
         reached: impl IntoIterator<Item = (Reached<'a>, Access)>,
         unbound: bool,
     ) -> Result<(), Error> {
-        if !self.copies_over() {
-            return Ok(());
-        }
-        if !self.last().signals.is_empty() {
-            self.split()?;
-        }
-        let copies = self.overs_owed(reached, unbound);
-        self.record_overs(copies)
+        self.overs_before_overwrite(reached, unbound, None).map(|_| ())
     }
 
-    /// Pass-specific [`overs_before`](Self::overs_before) that checks, in the exact segment the
-    /// pass will record into (after any pending-signal split), whether `discarded_id` has not yet
-    /// been used in that segment. Returns that id when eligible so the caller may cancel only its
-    /// leading upload once `pass.begin` has been recorded.
-    pub(crate) fn overs_before_pass<'a>(
+    /// Records the usual dependencies. After a pending signal splits the segment, remembers
+    /// whether its first use of the destination will replace all the imported texels. The caller
+    /// cancels the leading upload only after recording that overwrite.
+    pub(crate) fn overs_before_overwrite<'a>(
         &mut self,
         reached: impl IntoIterator<Item = (Reached<'a>, Access)>,
         unbound: bool,
@@ -1856,7 +1848,7 @@ impl Building {
     }
 
     /// Cancels the leading upload for `texture` in the current segment after a proven full-extent
-    /// clear or discard load has begun, counting the elided upload in [`crate::Metrics::over_copy_in_elided`].
+    /// overwrite has been recorded, counting the elided upload in [`crate::Metrics::over_copy_in_elided`].
     pub(crate) fn cancel_first_discard_lean(&mut self, texture: u32) {
         if self.last().overs.cancel_first_discard_lean(texture) {
             self.device.core().counters.over_copy_in_elided();

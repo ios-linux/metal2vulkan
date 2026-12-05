@@ -3455,3 +3455,49 @@ pub(crate) mod on_device {
         });
     }
 }
+
+#[test]
+fn only_a_complete_single_slab_covers_the_import_upload() {
+    use crate::blit::covers_upload;
+
+    let color = vk::ImageAspectFlags::COLOR;
+    let full = Placed {
+        level: 0,
+        layer: 0,
+        origin: [0; 3],
+        size: [64, 8, 1],
+    };
+    let upload = vk::BufferImageCopy::default()
+        .image_subresource(full.layers(color))
+        .image_extent(full.extent());
+    let slab = |thickness| {
+        Some(Slabs::Across {
+            axis: 0,
+            thickness,
+            reversed: false,
+        })
+    };
+    assert!(covers_upload(full, color, slab(64), &upload));
+    for partial in [
+        Placed { level: 1, ..full },
+        Placed { layer: 1, ..full },
+        Placed {
+            origin: [1, 0, 0],
+            ..full
+        },
+        Placed {
+            size: [63, 8, 1],
+            ..full
+        },
+    ] {
+        assert!(!covers_upload(partial, color, slab(64), &upload));
+    }
+    assert!(!covers_upload(
+        full,
+        vk::ImageAspectFlags::DEPTH,
+        slab(64),
+        &upload
+    ));
+    assert!(!covers_upload(full, color, slab(32), &upload));
+    assert!(!covers_upload(full, color, None, &upload));
+}

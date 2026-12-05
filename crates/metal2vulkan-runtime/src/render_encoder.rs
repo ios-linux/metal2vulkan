@@ -1032,7 +1032,8 @@ fn begin(
             .map(|texture| (TextureObject::object(texture).placement(), Access::Write));
         building.places(places)?;
     }
-    let first_discard = building.overs_before_pass(overs(), false, pass.discarded_imported_target())?;
+    let first_discard =
+        building.overs_before_overwrite(overs(), false, pass.discarded_imported_target())?;
     let opens = building.opens_command_buffer();
     let command = building.ordered_command()?;
     // The attachments and resolve textures the pass writes, marked after `ordered_command`, which

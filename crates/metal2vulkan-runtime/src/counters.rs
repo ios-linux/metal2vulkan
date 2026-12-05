@@ -1960,7 +1960,7 @@ impl Counters {
         self.atomics.retained_import_hits.fetch_add(1, Relaxed);
     }
 
-    /// Records a leading imported buffer-to-image copy elided by a full-subresource clear or discard load.
+    /// Records a leading imported buffer-to-image copy elided by a full overwrite or discard load.
     pub(crate) fn over_copy_in_elided(&self) {
         self.atomics.over_copy_in_elided.fetch_add(1, Relaxed);
     }
@@ -3207,8 +3207,8 @@ pub struct Metrics {
     pub over_copies_imported_out: u64,
     /// The logical texel bytes of [`over_copies_imported_out`](Self::over_copies_imported_out).
     pub over_copy_bytes_imported_out: u64,
-    /// Leading imported buffer-to-image uploads cancelled because a full-subresource clear or discard
-    /// load was the segment's first use of the texture.
+    /// Leading imported buffer-to-image uploads cancelled because a full overwrite or discard load
+    /// was the segment's first use of the texture.
     pub over_copy_in_elided: u64,
     /// Segment leading-upload requests satisfied by the preceding stored imported image.
     /// A later segment in the same batch can still request an upload.
