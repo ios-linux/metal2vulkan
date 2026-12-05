@@ -100,21 +100,21 @@ fn joined_empty_and_disjoint_barriers_merge_into_one() {
 
     assert!(joined(&[], &[a2], &mut out));
     assert_eq!(out.len(), 1);
-    assert_eq!(out[0].image, img(2));
-    assert_eq!((out[0].old_layout, out[0].new_layout), (READ_ONLY, ATTACHMENT));
+    assert_eq!(out[0].image.as_raw(), img(2).as_raw());
+    assert_eq!((out[0].old_layout.as_raw(), out[0].new_layout.as_raw()), (READ_ONLY.as_raw(), ATTACHMENT.as_raw()));
 
     assert!(joined(&[b1], &[], &mut out));
     assert_eq!(out.len(), 1);
-    assert_eq!(out[0].image, img(1));
-    assert_eq!((out[0].old_layout, out[0].new_layout), (TRANSFER_DST, READ_ONLY));
+    assert_eq!(out[0].image.as_raw(), img(1).as_raw());
+    assert_eq!((out[0].old_layout.as_raw(), out[0].new_layout.as_raw()), (TRANSFER_DST.as_raw(), READ_ONLY.as_raw()));
 
     // Disjoint images join into one barrier containing both transitions.
     assert!(joined(&[b1], &[a2], &mut out));
     assert_eq!(out.len(), 2);
-    assert_eq!(out[0].image, img(2));
-    assert_eq!((out[0].old_layout, out[0].new_layout), (READ_ONLY, ATTACHMENT));
-    assert_eq!(out[1].image, img(1));
-    assert_eq!((out[1].old_layout, out[1].new_layout), (TRANSFER_DST, READ_ONLY));
+    assert_eq!(out[0].image.as_raw(), img(2).as_raw());
+    assert_eq!((out[0].old_layout.as_raw(), out[0].new_layout.as_raw()), (READ_ONLY.as_raw(), ATTACHMENT.as_raw()));
+    assert_eq!(out[1].image.as_raw(), img(1).as_raw());
+    assert_eq!((out[1].old_layout.as_raw(), out[1].new_layout.as_raw()), (TRANSFER_DST.as_raw(), READ_ONLY.as_raw()));
 
     // Same image, disjoint mip level, array layer, and aspect all join cleanly.
     let same_img_other_mip = away_barrier(
@@ -176,20 +176,20 @@ fn joined_identical_subresource_collapses_or_elides_transition() {
     );
     assert!(joined(&[b], &[a], &mut out));
     assert_eq!(out.len(), 1);
-    assert_eq!(out[0].image, img(1));
-    assert_eq!((out[0].old_layout, out[0].new_layout), (TRANSFER_DST, ATTACHMENT));
+    assert_eq!(out[0].image.as_raw(), img(1).as_raw());
+    assert_eq!((out[0].old_layout.as_raw(), out[0].new_layout.as_raw()), (TRANSFER_DST.as_raw(), ATTACHMENT.as_raw()));
     assert_eq!(
-        out[0].src_stage_mask,
-        vk::PipelineStageFlags2::COPY | vk::PipelineStageFlags2::ALL_COMMANDS
+        out[0].src_stage_mask.as_raw(),
+        (vk::PipelineStageFlags2::COPY | vk::PipelineStageFlags2::ALL_COMMANDS).as_raw()
     );
     assert_eq!(
-        out[0].src_access_mask,
-        vk::AccessFlags2::TRANSFER_WRITE | vk::AccessFlags2::MEMORY_WRITE
+        out[0].src_access_mask.as_raw(),
+        (vk::AccessFlags2::TRANSFER_WRITE | vk::AccessFlags2::MEMORY_WRITE).as_raw()
     );
-    assert_eq!(out[0].dst_stage_mask, vk::PipelineStageFlags2::ALL_COMMANDS);
+    assert_eq!(out[0].dst_stage_mask.as_raw(), vk::PipelineStageFlags2::ALL_COMMANDS.as_raw());
     assert_eq!(
-        out[0].dst_access_mask,
-        vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE
+        out[0].dst_access_mask.as_raw(),
+        (vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE).as_raw()
     );
 
     // 2. Direct collapse: TRANSFER_DST -> READ_ONLY + READ_ONLY -> TRANSFER_SRC
@@ -205,11 +205,11 @@ fn joined_identical_subresource_collapses_or_elides_transition() {
     assert!(joined(&[b], &[to_src], &mut out));
     assert_eq!(out.len(), 1);
     assert_eq!(
-        (out[0].old_layout, out[0].new_layout),
-        (TRANSFER_DST, TRANSFER_SRC)
+        (out[0].old_layout.as_raw(), out[0].new_layout.as_raw()),
+        (TRANSFER_DST.as_raw(), TRANSFER_SRC.as_raw())
     );
-    assert_eq!(out[0].dst_stage_mask, vk::PipelineStageFlags2::COPY);
-    assert_eq!(out[0].dst_access_mask, vk::AccessFlags2::TRANSFER_READ);
+    assert_eq!(out[0].dst_stage_mask.as_raw(), vk::PipelineStageFlags2::COPY.as_raw());
+    assert_eq!(out[0].dst_access_mask.as_raw(), vk::AccessFlags2::TRANSFER_READ.as_raw());
 
     // 3. Same-layout round-trip elision (e.g. consecutive partial glyph atlas uploads):
     //    TRANSFER_DST -> READ_ONLY + READ_ONLY -> TRANSFER_DST => 0 image barriers.
@@ -235,10 +235,10 @@ fn joined_identical_subresource_collapses_or_elides_transition() {
     );
     assert!(joined(&[b], &[discard], &mut out));
     assert_eq!(out.len(), 1);
-    assert_eq!((out[0].old_layout, out[0].new_layout), (UNDEFINED, TRANSFER_DST));
+    assert_eq!((out[0].old_layout.as_raw(), out[0].new_layout.as_raw()), (UNDEFINED.as_raw(), TRANSFER_DST.as_raw()));
     assert_eq!(
-        out[0].src_access_mask,
-        vk::AccessFlags2::TRANSFER_WRITE | vk::AccessFlags2::MEMORY_WRITE
+        out[0].src_access_mask.as_raw(),
+        (vk::AccessFlags2::TRANSFER_WRITE | vk::AccessFlags2::MEMORY_WRITE).as_raw()
     );
 
     // 5. Mixed batch: one elided match + one disjoint `back` + one disjoint `away`.
@@ -253,8 +253,8 @@ fn joined_identical_subresource_collapses_or_elides_transition() {
     );
     assert!(joined(&[b, b_disjoint], &[to_dst, a_disjoint], &mut out));
     assert_eq!(out.len(), 2);
-    assert_eq!(out[0].image, img(3));
-    assert_eq!(out[1].image, img(2));
+    assert_eq!(out[0].image.as_raw(), img(3).as_raw());
+    assert_eq!(out[1].image.as_raw(), img(2).as_raw());
 
     // 6. 3D texture range using REMAINING_ARRAY_LAYERS matches identically and collapses.
     let r3d = color_range(0, 1, 0, vk::REMAINING_ARRAY_LAYERS);
@@ -270,8 +270,8 @@ fn joined_identical_subresource_collapses_or_elides_transition() {
     assert!(joined(&[b3d], &[a3d], &mut out));
     assert_eq!(out.len(), 1);
     assert_eq!(
-        (out[0].old_layout, out[0].new_layout),
-        (TRANSFER_DST, TRANSFER_SRC)
+        (out[0].old_layout.as_raw(), out[0].new_layout.as_raw()),
+        (TRANSFER_DST.as_raw(), TRANSFER_SRC.as_raw())
     );
 }
 
