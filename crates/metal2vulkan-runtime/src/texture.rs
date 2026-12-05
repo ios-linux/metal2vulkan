@@ -3901,7 +3901,7 @@ impl Made {
             memory,
             base,
             memory_type,
-            handle: _,
+            handle,
             block_len,
             at,
             bytes_per_row,
@@ -3969,6 +3969,15 @@ impl Made {
             } else {
                 None
             };
+            if handle == Some(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT)
+                && std::env::var_os("MTLVK_LOG_SURFACE_LAYOUT").is_some()
+            {
+                eprintln!(
+                    "mtlvk fresh host layout {}x{} {:?} usage={:?} requested_pitch={} driver_pitch={} offset={} layout_size={} required={} available={} rejection={:?}",
+                    d.width, d.height, d.pixel_format, d.usage, bytes_per_row,
+                    layout.row_pitch, layout.offset, layout.size, requirements.size, block_len, unfit
+                );
+            }
             if let Some(cause) = unfit {
                 return Err(Unmade::Unfit(cause));
             }
