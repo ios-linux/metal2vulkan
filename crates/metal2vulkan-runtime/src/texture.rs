@@ -1895,11 +1895,20 @@ impl Device {
                         (core.memory_type(class), None, false)
                     }
                 };
-                let rows = u64::from(d.height) * bytes_per_row;
-                let reach = (usage.contains(TextureUsage::RENDER_TARGET))
-                    .then(|| render_reach(rows, buffer.length() - offset));
-                resolve_reach =
-                    (plan.linear_resolves).then(|| render_reach(rows, buffer.length() - offset));
+                // A fresh host image has the entire allocation, including the last row's
+                // padding and the allocation tail. Bound its subresource for every usage.
+                let fresh_host = matches!(laid, Some(Laid::FreshHost(_)));
+                let span = if fresh_host {
+                    buffer.length()
+                } else {
+                    render_reach(
+                        u64::from(d.height).saturating_mul(bytes_per_row),
+                        buffer.length() - offset,
+                    )
+                };
+                let reach =
+                    (fresh_host || usage.contains(TextureUsage::RENDER_TARGET)).then_some(span);
+                resolve_reach = plan.linear_resolves.then_some(span);
                 let bind = Bind::InPlace {
                     memory: memory.device_memory(),
                     base: memory.base(),
@@ -2521,9 +2530,7 @@ fn check_over(
             && buffer.offset() == 0
             && buffer.length() == block.memory.len =>
         {
-            if bytes_per_row != row {
-                return Ok(Err(OverCause::Pitch));
-            }
+            // Whole-texel pitches passed validation above. Check the actual image layout at bind.
             Laid::FreshHost(memory_type)
         }
         (None, Some(own)) => return Ok(Err(memory_cause(own))),
@@ -6747,7 +6754,7 @@ impl Buffer {
     }
 
     /// Makes a Metal buffer-backed texture for a newly allocated IOSurface before publication.
-    /// A whole coherent host import with matching tight linear rows can share its pages with
+    /// A whole coherent host import with a matching linear row pitch can share its pages with
     /// the image. Returns after the initial layout transition on that path. Other layouts use
     /// the same representation as [`Buffer::new_texture`].
     ///

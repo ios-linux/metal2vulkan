@@ -3309,6 +3309,17 @@ pub(crate) mod on_device {
     #[cfg(all(feature = "experimental-gpu-tests", m2v_cpu_icd))]
     #[test]
     fn unpublished_iosurface_sample_and_render_match_staging() {
+        check_unpublished_iosurface(64, 256);
+    }
+
+    #[cfg(all(feature = "experimental-gpu-tests", m2v_cpu_icd))]
+    #[test]
+    fn unpublished_iosurface_padded_rows_match_staging() {
+        check_unpublished_iosurface(1206, 4864);
+    }
+
+    #[cfg(all(feature = "experimental-gpu-tests", m2v_cpu_icd))]
+    fn check_unpublished_iosurface(width: u32, driver_pitch: u64) {
         use crate::tests::import::on_device::{free, host_memory, releasing, wait_until};
         use std::sync::atomic::Ordering;
 
@@ -3338,16 +3349,15 @@ pub(crate) mod on_device {
             let (positions, colors) = vertices(&device, &mut buffers);
             let queue = device.new_command_queue(4).expect("queue");
             let output = target(&device, format, TextureUsage::RENDER_TARGET);
-            const WIDTH: u32 = 64;
-            let mut d = TextureDescriptor::new(TextureType::Type2D, format, WIDTH, SIDE);
+            let mut d = TextureDescriptor::new(TextureType::Type2D, format, width, SIDE);
             d.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
             let expected = |x: u32, y: u32| [(x * 31) as u8, (y * 29) as u8, 137, 255];
             let sampled_bytes: Vec<_> = (0..SIDE)
                 .flat_map(|y| (0..SIDE).flat_map(move |x| expected(x, y)))
                 .collect();
             for direct in [true, false] {
-                let row = u64::from(WIDTH * 4);
-                let pitch = row + if direct { 0 } else { 4 };
+                let row = u64::from(width * 4);
+                let pitch = driver_pitch + if direct { 0 } else { 4 };
                 let len = (pitch * u64::from(SIDE)).next_multiple_of(alignment);
                 let (pointer, mapping) = host_memory(len, alignment);
                 let (release, released) = releasing();
@@ -3360,12 +3370,37 @@ pub(crate) mod on_device {
                 let plane =
                     unsafe { backing.new_unpublished_surface_texture(&d, Some(first), pitch) }
                         .expect("surface plane");
-                assert_eq!(plane.copied_over().is_none(), direct);
+                assert_eq!(
+                    plane.copied_over().is_none(),
+                    direct,
+                    "{name}: width {width}, requested pitch {pitch}"
+                );
+                if direct {
+                    use ash::vk;
+                    let color = vk::ImageSubresource {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        array_layer: 0,
+                    };
+                    // SAFETY: the direct plane is a live linear, single-level RGBA8 image.
+                    let layout = unsafe {
+                        device
+                            .core()
+                            .device
+                            .get_image_subresource_layout(plane.image(), color)
+                    };
+                    println!(
+                        "{name}: {width} x {SIDE} RGBA8 rowPitch {}",
+                        layout.row_pitch
+                    );
+                    assert_eq!((layout.offset, layout.row_pitch), (0, pitch));
+                    assert!(layout.size <= len);
+                }
                 let mut bytes = vec![0xa5; len as usize];
                 for y in 0..SIDE {
-                    for x in 0..WIDTH {
+                    for x in 0..width {
                         let at = (u64::from(y) * pitch + u64::from(x * 4)) as usize;
-                        bytes[at..at + 4].copy_from_slice(&expected(x / (WIDTH / SIDE), y));
+                        bytes[at..at + 4].copy_from_slice(&expected(x * SIDE / width, y));
                     }
                 }
                 // SAFETY: construction completed the direct image's initial transition.
