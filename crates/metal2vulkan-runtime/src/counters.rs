@@ -872,6 +872,7 @@ struct Atomics {
     over_copies_imported_out: AtomicU64,
     over_copy_bytes_imported_out: AtomicU64,
     over_copy_in_elided: AtomicU64,
+    retained_import_hits: AtomicU64,
     over_copy_bytes_private: AtomicU64,
     over_copy_bytes_shared: AtomicU64,
     /// Each [`OverCause`]'s over-copies, at its index: their count and bytes.
@@ -1944,6 +1945,13 @@ impl Counters {
         }
     }
 
+    pub(crate) fn retained_import(&self) {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *ENABLED.get_or_init(|| std::env::var("MTLVK_COPY_STATS").as_deref() == Ok("1")) {
+            self.atomics.retained_import_hits.fetch_add(1, Relaxed);
+        }
+    }
+
     /// Records a leading imported buffer-to-image copy elided by a full-subresource clear.
     pub(crate) fn over_copy_in_elided(&self) {
         self.atomics.over_copy_in_elided.fetch_add(1, Relaxed);
@@ -2205,6 +2213,7 @@ impl Counters {
             over_copies_imported_out,
             over_copy_bytes_imported_out,
             over_copy_in_elided: a.over_copy_in_elided.load(Relaxed),
+            retained_import_hits: a.retained_import_hits.load(Relaxed),
             over_copy_bytes_private: a.over_copy_bytes_private.load(Relaxed),
             over_copy_bytes_shared: a.over_copy_bytes_shared.load(Relaxed),
             over_copies_host_memory: over(OverCause::HostMemory)[0],
@@ -3191,6 +3200,9 @@ pub struct Metrics {
     /// Leading imported buffer-to-image uploads cancelled because a full-subresource clear render
     /// pass was the segment's first use of the texture.
     pub over_copy_in_elided: u64,
+    /// Segment leading-upload requests satisfied by the preceding stored image. Enabled by
+    /// MTLVK_COPY_STATS=1. A later segment can still request the same batch upload.
+    pub retained_import_hits: u64,
     /// Of [`over_copy_bytes`](Self::over_copy_bytes), those of a texture whose buffer's bytes
     /// shaders reach are in Private memory ([`MemoryClass::Private`], `MTLStorageModePrivate`),
     /// which no host write reaches: an exported block's

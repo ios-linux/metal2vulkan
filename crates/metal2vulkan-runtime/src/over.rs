@@ -129,6 +129,8 @@ pub(crate) fn copied(texture: Option<&Arc<TextureInner>>) -> u32 {
 /// and the buffers it wrote.
 #[derive(Default)]
 pub(crate) struct Overs {
+    /// A single imported image whose final write this segment copied back at its end.
+    pub(crate) stored_import: Option<(vk::Image, Span)>,
     /// The textures it used; once it has ended, those that lean on the leading copy alone.
     used: Vec<Used>,
     /// The blocks the used textures lie in.
@@ -408,6 +410,13 @@ impl Overs {
     /// which the caller records), and the textures kept are those that lean on the leading copy.
     pub(crate) fn end(&mut self) -> Vec<OverCopy> {
         let mut back = Vec::new();
+        if let [used] = self.used.as_slice() {
+            if used.buffer_stale && !used.image_stale && !self.unbound
+                && used.copy.imported && !used.copy.exported
+            {
+                self.stored_import = Some((used.copy.image, used.copy.memory));
+            }
+        }
         self.backs(&mut back, |_| true);
         self.used.retain(|used| used.leans);
         back

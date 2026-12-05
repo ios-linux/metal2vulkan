@@ -1577,6 +1577,7 @@ field	metal2vulkan-runtime::Metrics.rendering_interrupts	pub rendering_interrupt
 field	metal2vulkan-runtime::Metrics.resolve_copies	pub resolve_copies: u64
 field	metal2vulkan-runtime::Metrics.resolve_copy_bytes	pub resolve_copy_bytes: u64
 field	metal2vulkan-runtime::Metrics.resolves	pub resolves: u64
+field	metal2vulkan-runtime::Metrics.retained_import_hits	pub retained_import_hits: u64
 field	metal2vulkan-runtime::Metrics.ring_block_allocations	pub ring_block_allocations: SiteAllocations
 field	metal2vulkan-runtime::Metrics.ring_writes	pub ring_writes: u64
 field	metal2vulkan-runtime::Metrics.runtime_command_buffer_gpu_nanos	pub runtime_command_buffer_gpu_nanos: u64
