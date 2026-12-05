@@ -2391,6 +2391,108 @@ pub(crate) mod on_device {
 
     #[cfg(all(feature = "experimental-gpu-tests", m2v_cpu_icd))]
     #[test]
+    fn every_device_reuses_depth_and_stencil_tests_across_render_passes() {
+        let library = examples().expect("the runtime examples fixture");
+        each_device("cross_pass_depth_tests", |name, _, device| {
+            let mut d = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+            d.depth_format = Some(PixelFormat::Depth32Float);
+            let depth_pipeline = state(name, &device, &d);
+            d.depth_format = None;
+            d.stencil_format = Some(PixelFormat::Stencil8);
+            let stencil_pipeline = state(name, &device, &d);
+            let mut buffers = Buffers::new(&device);
+            let (positions, colors) = vertices(&device, &mut buffers);
+            let queue = device.new_command_queue(2).expect("a queue");
+            let render = |fresh: bool| {
+                let attachment = |format| target(&device, format, TextureUsage::RENDER_TARGET);
+                let color = attachment(PixelFormat::RGBA8Unorm);
+                let depth = attachment(PixelFormat::Depth32Float);
+                let stencil = attachment(PixelFormat::Stencil8);
+                let cb = queue.command_buffer().expect("a command buffer");
+                let event = device.new_event().expect("an event");
+                let mut total = [0usize; 4];
+                for x in 0..SIDE {
+                    if x > 0 && (fresh || x == 5) {
+                        cb.encode_signal_event(&event, u64::from(x)).unwrap();
+                    }
+                    let mut pass = pass(&color, (x >= 4).then_some(&stencil));
+                    pass.color_attachments[0].store_action = crate::StoreAction::Store;
+                    if x > 0 {
+                        pass.color_attachments[0].load_action = crate::LoadAction::Load;
+                    }
+                    let mut desc = DepthStencilDescriptor::default();
+                    let pipeline = if x < 4 {
+                        pass.depth_attachment.texture = Some(depth.clone());
+                        pass.depth_attachment.load_action = crate::LoadAction::Clear;
+                        pass.depth_attachment.clear_depth = 1.0;
+                        desc.depth_compare_function = if x == 3 {
+                            CompareFunction::Never
+                        } else {
+                            CompareFunction::Less
+                        };
+                        desc.depth_write_enabled = x < 2;
+                        &depth_pipeline
+                    } else {
+                        pass.stencil_attachment.load_action = crate::LoadAction::Clear;
+                        if x < 6 {
+                            for face in [&mut desc.front_face_stencil, &mut desc.back_face_stencil] {
+                                face.stencil_compare_function = CompareFunction::Never;
+                            }
+                        }
+                        &stencil_pipeline
+                    };
+                    let tests = device.new_depth_stencil_state(&desc);
+                    let mut encoder = cb.render_command_encoder(&pass).expect("a render encoder");
+                    encoder.set_render_pipeline_state(pipeline).unwrap();
+                    encoder.set_depth_stencil_state(Some(&tests)).unwrap();
+                    encoder.set_vertex_buffer(Some(&positions), 0, 0).unwrap();
+                    encoder.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
+                    encoder.set_scissor_rect(ScissorRect {
+                        x: u64::from(x),
+                        y: 0,
+                        width: 1,
+                        height: u64::from(SIDE),
+                    });
+                    // Blue then white at equal depth. A successful Less write blocks white.
+                    for first in [3, 6] {
+                        encoder
+                            .draw_primitives(PrimitiveType::Triangle, first, 3, 1, 0)
+                            .unwrap();
+                    }
+                    let counts = encoder.depth_stencil_test_commands();
+                    let expected = match x {
+                        _ if fresh => [1; 4],
+                        0 | 5 => [1; 4],
+                        2 => [0, 1, 0, 0],
+                        3 => [0, 0, 1, 0],
+                        4 => [1, 0, 1, 1],
+                        6 => [0, 0, 0, 1],
+                        _ => [0; 4],
+                    };
+                    assert_eq!(counts, expected, "{name}: column {x}, fresh={fresh}");
+                    for (sum, count) in total.iter_mut().zip(counts) {
+                        *sum += count;
+                    }
+                    encoder.end_encoding();
+                }
+                run(name, &cb);
+                (total, read(&color, 4))
+            };
+            let (before, reference) = render(true);
+            let (after, pixels) = render(false);
+            assert_eq!((before, after), ([8; 4], [3, 3, 4, 4]), "{name}");
+            assert_eq!(pixels, reference, "{name}: RGBA against fresh segments");
+            let expected = texels(|x, _| match x {
+                0 | 1 => BLUE,
+                2 | 6 | 7 => WHITE,
+                _ => BLACK,
+            });
+            assert_eq!(pixels, expected, "{name}: RGBA bytes");
+        });
+    }
+
+    #[cfg(all(feature = "experimental-gpu-tests", m2v_cpu_icd))]
+    #[test]
     fn every_device_reuses_stencil_across_render_passes() {
         let library = examples().expect("the runtime examples fixture");
         let mut d = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);

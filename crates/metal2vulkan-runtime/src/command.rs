@@ -283,6 +283,10 @@ pub(crate) struct Building {
     pub(crate) bias_factors: Option<[u32; 3]>,
     /// Bit patterns of the dynamic blend constants last established in this segment.
     pub(crate) blend_constants: Option<[u32; 4]>,
+    /// Dynamic depth test enable, write enable and compare operation in this segment.
+    pub(crate) depth: Option<(bool, bool, vk::CompareOp)>,
+    /// Dynamic stencil test enable in this segment.
+    pub(crate) stencil_enabled: Option<bool>,
     /// Effective stencil face state and reference values last recorded in this segment.
     pub(crate) stencil_faces: Option<[crate::depth_stencil::Face; 2]>,
     pub(crate) stencil_references: Option<[u32; 2]>,
@@ -551,6 +555,8 @@ impl CommandBuffer {
                         bias_enabled: None,
                         bias_factors: None,
                         blend_constants: None,
+                        depth: None,
+                        stencil_enabled: None,
                         stencil_faces: None,
                         stencil_references: None,
                         index_binding: None,
@@ -1194,6 +1200,8 @@ impl Building {
         self.bias_enabled = None;
         self.bias_factors = None;
         self.blend_constants = None;
+        self.depth = None;
+        self.stencil_enabled = None;
         self.stencil_faces = None;
         self.stencil_references = None;
         self.index_binding = None;

@@ -198,7 +198,7 @@ const MAX_VIEWPORTS: usize = 16;
 /// front face, the depth test, the stencil references, the blend constants, the depth bias, the
 /// stencil test and the pass's sample locations, where it sets its own. A setter marks its state
 /// only where the value it sets differs from the one it replaces, and a draw records of the depth
-/// and stencil tests only the fields that differ from the ones the encoder last recorded.
+/// and stencil tests only the fields that differ from the ones last recorded in the segment.
 const VIEWPORT: u32 = 1;
 const CULL: u32 = 2;
 const FRONT: u32 = 4;
@@ -3324,9 +3324,12 @@ impl RenderCommandEncoder {
             building.bias_enabled = None;
             building.bias_factors = None;
             building.blend_constants = None;
+            building.depth = None;
+            building.stencil_enabled = None;
             building.stencil_faces = None;
             building.stencil_references = None;
-            self.dirty |= STENCIL | VIEWPORT | SCISSOR | CULL | FRONT | REFERENCE | BIAS | BLEND;
+            self.dirty |=
+                DEPTH | STENCIL | VIEWPORT | SCISSOR | CULL | FRONT | REFERENCE | BIAS | BLEND;
         }
         // After a draw by bits, the push bytes keep every fragment again, and the next draw
         // records the encoder's tests and reference where they differ from the last draw's.
@@ -3991,7 +3994,7 @@ impl RenderCommandEncoder {
                 }
             }
             let building = self.building.as_mut().expect("an open render encoder");
-            // Each encoder starts dirty. Compare its requested faces and references
+            // Each encoder starts dirty. Compare its requested tests, faces and references
             // against the effective Vulkan values in this command buffer.
             if dirty & (DEPTH | STENCIL) != 0 {
                 let parts = (dirty & DEPTH != 0, dirty & STENCIL != 0);
@@ -4138,9 +4141,12 @@ impl RenderCommandEncoder {
         building.bias_enabled = None;
         building.bias_factors = None;
         building.blend_constants = None;
+        building.depth = None;
+        building.stencil_enabled = None;
         building.stencil_faces = None;
         building.stencil_references = None;
-        self.dirty |= STENCIL | VIEWPORT | SCISSOR | CULL | FRONT | REFERENCE | BIAS | BLEND;
+        self.dirty |=
+            DEPTH | STENCIL | VIEWPORT | SCISSOR | CULL | FRONT | REFERENCE | BIAS | BLEND;
         let recorded = record(building, core);
         // SAFETY: the command buffer records outside any rendering and keeps each attachment's
         // texture until it retires; each attachment stays in the layout the pass renders it in,
@@ -4285,6 +4291,12 @@ impl Drop for RenderCommandEncoder {
 
 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
 impl RenderCommandEncoder {
+    /// Depth test enable, depth write enable, depth compare and stencil test enable commands.
+    #[cfg(all(feature = "experimental-gpu-tests", m2v_cpu_icd))]
+    pub(crate) fn depth_stencil_test_commands(&self) -> [usize; 4] {
+        self.recorded.test_commands
+    }
+
     /// Stencil op, compare mask and write mask commands emitted by this encoder.
     pub(crate) fn stencil_face_commands(&self) -> [usize; 3] {
         self.recorded.commands
@@ -4324,14 +4336,14 @@ impl RenderCommandEncoder {
 
 #[derive(Default)]
 struct RecordedTests {
-    depth: Option<(bool, bool, vk::CompareOp)>,
-    stencil_enabled: Option<bool>,
+    #[cfg(all(test, feature = "experimental-gpu-tests", m2v_cpu_icd))]
+    test_commands: [usize; 4],
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     commands: [usize; 3],
 }
 
 impl RecordedTests {
-    /// Record the changed fields, establishing both faces when the segment cache is empty.
+    /// Record the changed fields, establishing each requested state when the segment cache is empty.
     ///
     /// # Safety
     ///
@@ -4347,20 +4359,36 @@ impl RecordedTests {
         // SAFETY: by the caller.
         unsafe {
             if depth {
-                let was = self.depth.replace(t.depth());
+                let was = building.depth.replace(t.depth());
                 if was.is_none_or(|w| w.0 != t.depth_test) {
                     device.cmd_set_depth_test_enable(command, t.depth_test);
+                    #[cfg(all(test, feature = "experimental-gpu-tests", m2v_cpu_icd))]
+                    {
+                        self.test_commands[0] += 1;
+                    }
                 }
                 if was.is_none_or(|w| w.1 != t.depth_write) {
                     device.cmd_set_depth_write_enable(command, t.depth_write);
+                    #[cfg(all(test, feature = "experimental-gpu-tests", m2v_cpu_icd))]
+                    {
+                        self.test_commands[1] += 1;
+                    }
                 }
                 if was.is_none_or(|w| w.2 != t.depth_compare) {
                     device.cmd_set_depth_compare_op(command, t.depth_compare);
+                    #[cfg(all(test, feature = "experimental-gpu-tests", m2v_cpu_icd))]
+                    {
+                        self.test_commands[2] += 1;
+                    }
                 }
             }
             if stencil {
-                if self.stencil_enabled.replace(t.stencil) != Some(t.stencil) {
+                if building.stencil_enabled.replace(t.stencil) != Some(t.stencil) {
                     device.cmd_set_stencil_test_enable(command, t.stencil);
+                    #[cfg(all(test, feature = "experimental-gpu-tests", m2v_cpu_icd))]
+                    {
+                        self.test_commands[3] += 1;
+                    }
                 }
                 let old_faces = building.stencil_faces.replace(t.faces);
                 stencil_faces(
