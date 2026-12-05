@@ -1570,8 +1570,7 @@ impl RenderCommandEncoder {
     /// past the device's limits) that covers a pixel of the render area.
     pub fn set_viewport(&mut self, viewport: Viewport) -> Result<(), Error> {
         let v = self.checked(viewport)?;
-        self.viewports[0] = v;
-        self.viewports_set(1);
+        self.store_viewports(std::slice::from_ref(&v));
         Ok(())
     }
 
@@ -1629,13 +1628,19 @@ impl RenderCommandEncoder {
         }
     }
 
-    /// The first `count` viewports are set: each later draw records them, and one whose vertex
-    /// function writes `[[viewport_array_index]]` pushes the count.
-    fn viewports_set(&mut self, count: usize) {
+    /// Store validated viewports. Preserve signed zero in the depth range and origins.
+    fn store_viewports(&mut self, checked: &[Viewport]) {
+        let count = checked.len();
+        let bits = |v: &Viewport| {
+            [v.origin_x, v.origin_y, v.width, v.height, v.znear, v.zfar].map(f64::to_bits)
+        };
         if count != self.viewport_count {
             self.viewport_count = count;
             self.push_filled = false;
+        } else if self.viewports[..count].iter().map(bits).eq(checked.iter().map(bits)) {
+            return;
         }
+        self.viewports[..count].copy_from_slice(checked);
         self.dirty |= VIEWPORT;
     }
 
@@ -1973,8 +1978,7 @@ impl RenderCommandEncoder {
         for (at, viewport) in checked.iter_mut().zip(viewports) {
             *at = self.checked(*viewport)?;
         }
-        self.viewports = checked;
-        self.viewports_set(viewports.len());
+        self.store_viewports(&checked[..viewports.len()]);
         Ok(())
     }
 

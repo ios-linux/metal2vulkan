@@ -2514,52 +2514,83 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
         });
     }
 
-    /// Adjacent changes share a bind. Switching pipelines remaps the same two Vulkan
-    /// bindings to the other pair of Metal slots, even without another buffer setter.
+    /// Adjacent changes share a bind. Switching pipelines remaps the same three Vulkan
+    /// bindings to the other Metal slots, even without another buffer setter.
     #[test]
     fn every_device_batches_adjacent_vertex_bindings() {
         use crate::buffer::BufferObject;
 
-        let Some(library) = library(&engine_dir().join("fca_vertex_unread_attribute.ll")) else {
-            return;
-        };
+        let bitcode = llvm_assemble_text(r#"target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v28-apple-macosx26.0.0"
+define <{ <4 x float>, <4 x float> }> @vertex(<4 x float> %pos, <4 x float> %mask, <4 x float> %rgb) {
+  %rgba = fadd <4 x float> %mask, %rgb
+  %v = insertvalue <{ <4 x float>, <4 x float> }> undef, <4 x float> %pos, 0
+  %out = insertvalue <{ <4 x float>, <4 x float> }> %v, <4 x float> %rgba, 1
+  ret <{ <4 x float>, <4 x float> }> %out
+}
+define <4 x float> @fragment(<4 x float> %rgba) {
+  ret <4 x float> %rgba
+}
+!air.vertex = !{!0}
+!air.fragment = !{!9}
+!air.version = !{!15}
+!air.language_version = !{!16}
+!0 = !{ptr @vertex, !1, !4}
+!1 = !{!2, !3}
+!2 = !{!"air.position", !"air.arg_type_name", !"float4", !"air.arg_name", !"position"}
+!3 = !{!"air.vertex_output", !"generated(4rgbaDv4_f)", !"air.arg_type_name", !"float4", !"air.arg_name", !"rgba"}
+!4 = !{!5, !6, !7}
+!5 = !{i32 0, !"air.vertex_input", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"pos"}
+!6 = !{i32 1, !"air.vertex_input", !"air.location_index", i32 1, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"mask"}
+!7 = !{i32 2, !"air.vertex_input", !"air.location_index", i32 2, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"rgb"}
+!9 = !{ptr @fragment, !10, !12}
+!10 = !{!11}
+!11 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4", !"air.arg_name", !"color"}
+!12 = !{!13}
+!13 = !{i32 0, !"air.fragment_input", !"generated(4rgbaDv4_f)", !"air.center", !"air.perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"rgba"}
+!15 = !{i32 2, i32 8, i32 0}
+!16 = !{!"Metal", i32 4, i32 0, i32 0}
+"#).expect("the three-attribute fixture");
+        let library = Library::from_air(&bitcode).expect("the library");
         let function = |name| {
-            let mut f = FunctionDescriptor::new(library.function(name).expect("the function"));
-            f.constants = FunctionConstantValues::defaults()
-                .with_index(0, FunctionConstantValue::new(DataType::Bool, [1]));
-            f.specialized = true;
-            StageSource::Function(f)
+            StageSource::Function(FunctionDescriptor::new(library.function(name).expect("the function")))
         };
         let descriptor = |base| {
-            let mut d = RenderPipelineDescriptor::new(function("fca_vertex_unread_attribute"));
-            d.fragment = Some(function("fca_fragment_unread_attribute"));
+            let mut d = RenderPipelineDescriptor::new(function("vertex"));
+            d.fragment = Some(function("fragment"));
             d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
             let mut vertex = VertexDescriptor::new();
-            for a in 0..2 {
+            for (a, slot) in [0, 4, 9].into_iter().enumerate() {
                 vertex.attributes.insert(
-                    a,
-                    VertexAttributeDescriptor::new(VertexFormat::Float4, 0, base + a),
+                    a as u32,
+                    VertexAttributeDescriptor::new(VertexFormat::Float4, 0, base + slot),
                 );
                 vertex
                     .layouts
-                    .insert(base + a, VertexBufferLayoutDescriptor::new(Some(16)));
+                    .insert(base + slot, VertexBufferLayoutDescriptor::new(Some(16)));
             }
             d.vertex_descriptor = Some(vertex);
             d
         };
         each_device("adjacent_vertex_binds", |name, _, device| {
-            let pipelines = [0, 2].map(|slot| state(name, &device, &descriptor(slot)));
+            let pipelines = [0, 1].map(|slot| state(name, &device, &descriptor(slot)));
             let xy = floats(&[
                 -1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0,
             ]);
-            // The fixture maps c to c * 0.5 + 0.25. These inputs produce exact endpoints.
-            let data = |c: [f32; 4]| floats(&c.map(|v| 2.0 * v - 0.5)).repeat(3);
+            let top = floats(&[
+                -1.0, 0.0, 0.0, 1.0, 3.0, 0.0, 0.0, 1.0, -1.0, 4.0, 0.0, 1.0,
+            ]);
+            let rgb = |[r, g, b, _]: [f32; 4]| floats(&[r, g, b, 0.0]).repeat(3);
             let mut a = Buffers::sized(&device, MemoryClass::Shared.block_len());
             let mut b = Buffers::sized(&device, MemoryClass::Shared.block_len());
             let xy_a = a.of(&device, &xy);
             let xy_b = b.of(&device, &xy);
-            let colors_a = a.of(&device, &[data(GREEN), data(WHITE)].concat());
-            let colors_b = b.of(&device, &data(BLUE));
+            let colors_a = a.of(&device, &[rgb(GREEN), rgb(WHITE)].concat());
+            let colors_b = b.of(&device, &rgb(BLUE));
+            let alpha = floats(&[0.0, 0.0, 0.0, 1.0]).repeat(3);
+            let mask_a = a.of(&device, &alpha);
+            let mask_b = b.of(&device, &alpha);
+            let top_a = a.of(&device, &top);
             let (one, at) = colors_a.device_range();
             let (two, other_at) = colors_b.device_range();
             assert_ne!(one, two);
@@ -2575,14 +2606,20 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
             let cb = queue.command_buffer().expect("a command buffer");
             for y in [0, SIDE / 2] {
                 let mut encoder = cb.render_command_encoder(&pass).expect("a render encoder");
-                for (slot, buffer) in [&xy_a, &colors_a, &xy_b, &colors_b].into_iter().enumerate() {
-                    draw(encoder.set_vertex_buffer(Some(buffer), 0, slot as u32));
+                for (slot, buffer) in [
+                    (0, &xy_a), (4, &mask_a), (9, &colors_a),
+                    (1, &xy_b), (5, &mask_b), (10, &colors_b),
+                ] {
+                    draw(encoder.set_vertex_buffer(Some(buffer), 0, slot));
                 }
-                for (x, count) in [1, 1, 2, 2, 3, 4, 4, 5].into_iter().enumerate() {
+                for (x, count) in [1, 1, 2, 2, 3, 4, 6, 7].into_iter().enumerate() {
                     let second = matches!(x, 2 | 3 | 7);
                     draw(encoder.set_render_pipeline_state(&pipelines[usize::from(second)]));
                     if x == 5 {
-                        draw(encoder.set_vertex_buffer_offset(48, 1));
+                        draw(encoder.set_vertex_buffer_offset(48, 9));
+                    } else if x == 6 {
+                        draw(encoder.set_vertex_buffer(Some(&top_a), 0, 0));
+                        draw(encoder.set_vertex_buffer_offset(0, 9));
                     }
                     encoder.set_scissor_rect(ScissorRect {
                         x: x as u64,
@@ -2590,16 +2627,37 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
                         width: 1,
                         height: u64::from(SIDE / 2),
                     });
-                    draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+                    let viewport = Viewport {
+                        origin_x: 0.0,
+                        origin_y: 0.0,
+                        width: f64::from(SIDE),
+                        height: f64::from(if matches!(x, 4 | 7) { SIDE / 2 } else { SIDE }),
+                        znear: 0.0,
+                        zfar: 1.0,
+                    };
+                    // A count-only change at column 3, then a shorter viewport at 4.
+                    for repeat in [false, true] {
+                        if x == 3 {
+                            draw(encoder.set_viewports(&[viewport; 2]));
+                        } else if repeat {
+                            draw(encoder.set_viewports(&[viewport]));
+                        } else {
+                            draw(encoder.set_viewport(viewport));
+                        }
+                        draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+                        let viewport_count = [1, 1, 1, 2, 3, 4, 4, 5][x];
+                        assert_eq!(encoder.clip_commands, [viewport_count, x + 1], "{name}: ({x}, {y})");
+                    }
                     assert_eq!(encoder.vertex_binds, count, "{name}: ({x}, {y})");
                 }
                 encoder.end_encoding();
                 pass.color_attachments[0].load_action = crate::LoadAction::Load;
             }
             run(name, &cb);
-            let want = texels(|x, _| match x {
+            let want = texels(|x, y| match x {
+                4 | 6 | 7 if y >= SIDE / 2 => BLACK,
                 2 | 3 | 7 => BLUE,
-                5 | 6 => WHITE,
+                5 => WHITE,
                 _ => GREEN,
             });
             assert_eq!(read(&color, 4), want, "{name}: RGBA bytes");
