@@ -785,6 +785,9 @@ pub struct RenderCommandEncoder {
     stencil_reference: [u32; 2],
     references: RecordedReferences,
     blend_color: [f32; 4],
+    /// Blend constant commands emitted by this encoder.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) blend_commands: usize,
     /// The alpha test reference's 8-bit unorm code (`metal2vulkan::bind::alpha_test_code`),
     /// Metal's 1 until set.
     alpha_test: u32,
@@ -906,6 +909,8 @@ impl CommandBuffer {
                     stencil_reference: [0; 2],
                     references: RecordedReferences::default(),
                     blend_color: [0.0; 4],
+                    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                    blend_commands: 0,
                     alpha_test: alpha_test_code(1.0),
                     line_width: 1.0,
                     raster,
@@ -2920,6 +2925,7 @@ impl RenderCommandEncoder {
         let hidden = topology == vk::PrimitiveTopology::POINT_LIST && !compiled.rasterizes_points();
         let pipeline = compiled.pipeline(topology, self.raster)?;
         let discards = compiled.discards();
+        let uses_blend_constants = compiled.uses_blend_constants();
         let writes_memory = draws.writes_memory;
         let building = (self.building.as_ref())
             .expect("an encoder holds its command buffer's recording until it ends");
@@ -3080,7 +3086,7 @@ impl RenderCommandEncoder {
                     core.device.cmd_set_rasterizer_discard_enable(command, true);
                 }
             }
-            self.record_state(topology, restart, hidden);
+            self.record_state(topology, restart, hidden, uses_blend_constants);
             // A mode's query begins at its first draw, after what that draw ended the rendering
             // to record first: the command buffer is inside the pass's rendering, and keeps the
             // query's pool until it retires.
@@ -3846,12 +3852,15 @@ impl RenderCommandEncoder {
         topology: vk::PrimitiveTopology,
         restart: bool,
         hidden: bool,
+        uses_blend_constants: bool,
     ) {
         let device = &self.core.device;
         let command = self.command;
         let dirty = self.dirty;
-        self.dirty = 0;
-        // SAFETY: the command buffer records; each state is dynamic in every render pipeline.
+        // A static blend-constant binding invalidates the dynamic value. Carry BLEND
+        // to the next draw until a pipeline that consumes the constants records them.
+        self.dirty = if uses_blend_constants { 0 } else { BLEND };
+        // SAFETY: the command buffer records and each emitted state is dynamic in this pipeline.
         unsafe {
             // As many scissors as viewports, as Vulkan's with-count states require.
             let count = self.viewport_count;
@@ -3906,8 +3915,12 @@ impl RenderCommandEncoder {
                 self.references
                     .record(device, command, self.stencil_reference);
             }
-            if dirty & BLEND != 0 {
+            if uses_blend_constants && dirty & BLEND != 0 {
                 device.cmd_set_blend_constants(command, &self.blend_color);
+                #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                {
+                    self.blend_commands += 1;
+                }
             }
             // Metal biases triangles alone, where the bias or the slope scale is not zero.
             let [constant, slope, clamp] = self.depth_bias;

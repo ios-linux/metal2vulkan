@@ -1395,6 +1395,73 @@ pub(crate) mod on_device {
         });
     }
 
+    /// White triangles expose the selected constant RGB exactly. Opaque triangles between
+    /// them exercise setters while constants are static and the return to dynamic state.
+    #[test]
+    fn every_device_records_blend_constants_only_for_pipelines_that_use_them() {
+        use metal2vulkan::metal::BlendFactor;
+
+        let Some(library) = examples() else {
+            return;
+        };
+        let plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        let mut blended = plain.clone();
+        let attachment = blended.color_attachments[0].as_mut().expect("color zero");
+        attachment.blending_enabled = true;
+        attachment.source_rgb_blend_factor = BlendFactor::BlendColor;
+        each_device("blend_constants", |name, _, device| {
+            let plain = state(name, &device, &plain);
+            let blended = state(name, &device, &blended);
+            let mut buffers = Buffers::new(&device);
+            let (positions, colors) = vertices(&device, &mut buffers);
+            let color = target(
+                &device,
+                PixelFormat::RGBA8Unorm,
+                TextureUsage::RENDER_TARGET,
+            );
+            let queue = device.new_command_queue(4).expect("a queue");
+            let cb = queue.command_buffer().expect("a command buffer");
+            let mut pass = pass(&color, None);
+            let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
+            for y in [0, SIDE / 2] {
+                let mut encoder = cb.render_command_encoder(&pass).expect("a render encoder");
+                draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
+                draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
+                for (x, count) in [1, 1, 1, 1, 2, 2, 3, 4].into_iter().enumerate() {
+                    let pipeline = match x {
+                        1..=3 | 5 => &plain,
+                        _ => &blended,
+                    };
+                    draw(encoder.set_render_pipeline_state(pipeline));
+                    match x {
+                        1 | 7 => encoder.set_blend_color(0.0, 1.0, 0.0, 1.0),
+                        2 => encoder.set_blend_color(1.0, 0.0, 0.0, 1.0),
+                        3 => encoder.set_blend_color(0.0, 0.0, 1.0, 1.0),
+                        _ => {}
+                    }
+                    encoder.set_scissor_rect(ScissorRect {
+                        x: x as u64,
+                        y: u64::from(y),
+                        width: 1,
+                        height: u64::from(SIDE / 2),
+                    });
+                    draw(encoder.draw_primitives(PrimitiveType::Triangle, 6, 3, 1, 0));
+                    assert_eq!(encoder.blend_commands, count, "{name}: ({x}, {y})");
+                }
+                encoder.end_encoding();
+                pass.color_attachments[0].load_action = crate::LoadAction::Load;
+            }
+            run(name, &cb);
+            let want = texels(|x, _| match x {
+                0 => BLACK,
+                4 | 6 => BLUE,
+                7 => GREEN,
+                _ => WHITE,
+            });
+            assert_eq!(read(&color, 4), want, "{name}: RGBA bytes");
+        });
+    }
+
     /// Draw both windings in each column. Only the front face can pass in the upper half,
     /// only the back in the lower half. Each compares its reference against cleared stencil.
     #[test]
