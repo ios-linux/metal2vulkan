@@ -5011,6 +5011,208 @@ define <4 x float> @fragment(<4 x float> %rgba) {
         });
     }
 
+    /// A draw that reads its pass's attachment through a texture, after a draw of the pass that
+    /// did not, ends the rendering and begins it again once (`Metrics::rendering_interrupts`):
+    /// through the feedback loop around the image's move, through a copy around the copy into its
+    /// shadow. The command buffer keeps the draw state across it, so the reading draw, of the
+    /// viewport, scissor, cull mode, winding, depth bias and index binding of the draw before it,
+    /// records none of them again: each count the first draw left stays. Every pixel is the first
+    /// draw's blue read plus the second's green.
+    #[test]
+    fn every_device_keeps_its_draw_state_across_an_ended_rendering() {
+        let Some(library) = examples() else {
+            return;
+        };
+        let plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        let own = descriptor(&library, "own_pixel_fragment", PixelFormat::RGBA8Unorm);
+        each_device("interrupt_state", |name, _, device| {
+            if !device.core().attachment_reads {
+                println!("{name}: no attachment reads");
+                return;
+            }
+            (device.grant_indices(IndexClass::Texture, 4096, 4))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let looped = device.core().feedback_loop;
+            let plain = state(name, &device, &plain);
+            let reading = state(name, &device, &own);
+            let mut buffers = Buffers::new(&device);
+            // One triangle over the whole target, blue for the plain draw and green, to add, for
+            // the reading one, drawn through one index binding.
+            let whole = [-1.0, -1.0, 3.0, -1.0, -1.0, 3.0];
+            let positions = buffers.of(&device, &floats(&whole));
+            let blue = buffers.of(&device, &floats(&[BLUE; 3].concat()));
+            let green = buffers.of(&device, &floats(&[[0.0, 1.0, 0.0, 0.0]; 3].concat()));
+            let indices = buffers.of(&device, &[0, 0, 1, 0, 2, 0, 0, 0]);
+            let indexed = IndexBuffer {
+                buffer: &indices,
+                offset: 0,
+                index_type: IndexType::UInt16,
+            };
+            let queue = device.new_command_queue(4).expect("a queue");
+            let color = readable(&device, PixelFormat::RGBA8Unorm, 1, 4096);
+            // The upload that moves the new target to its home layout, in a submission apart.
+            let upload = queue.command_buffer().expect("a command buffer");
+            (upload.record_for_test(&[], |_, _| {})).expect("a command buffer's commands");
+            run(name, &upload);
+            let counters = device.counters();
+            settled(&device);
+            let before = counters.metrics();
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut encoder = (command_buffer.render_command_encoder(&pass(&color, None)))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
+            let triangle = PrimitiveType::Triangle;
+            draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
+            draw(encoder.set_vertex_buffer(Some(&blue), 0, 1));
+            draw(encoder.set_fragment_texture(Some(&color), 0));
+            draw(encoder.set_render_pipeline_state(&plain));
+            draw(encoder.draw_indexed_primitives(triangle, 3, indexed, 1, 0, 0));
+            // The encoder's first draw records every state: one viewport and one scissor, the cull
+            // mode and the winding, the depth bias disabled (no factors), and the index binding.
+            let first = (
+                encoder.clip_commands,
+                encoder.facing_commands,
+                encoder.bias_commands,
+                encoder.index_binds,
+            );
+            assert_eq!(first, ([1, 1], [1, 1], [0, 1], 1), "{name}: the first draw's state");
+            // Metal orders the reading draw after the first by a memory barrier, which records
+            // nothing after draws that wrote no memory, before any move.
+            draw(encoder.memory_barrier());
+            draw(encoder.set_vertex_buffer(Some(&green), 0, 1));
+            draw(encoder.set_render_pipeline_state(&reading));
+            draw(encoder.draw_indexed_primitives(triangle, 3, indexed, 1, 0, 0));
+            let second = (
+                encoder.clip_commands,
+                encoder.facing_commands,
+                encoder.bias_commands,
+                encoder.index_binds,
+            );
+            assert_eq!(
+                second, first,
+                "{name}: the reading draw records no state again after the rendering ended"
+            );
+            encoder.end_encoding();
+            run(name, &command_buffer);
+            let after = counters.metrics();
+            assert_eq!(
+                after.rendering_interrupts - before.rendering_interrupts,
+                1,
+                "{name}: the rendering ended and began again once, loop {looped}"
+            );
+            let want = texels(|_, _| [0.0, 1.0, 1.0, 1.0]);
+            assert_eq!(
+                read(&color, 4),
+                want,
+                "{name}: every pixel blue read plus green"
+            );
+            println!(
+                "{name}: the draw state kept across an ended rendering, loop {looped}: \
+                 viewport and scissor {:?}, cull and winding {:?}, bias {:?}, index binds {}",
+                second.0, second.1, second.2, second.3
+            );
+        });
+    }
+
+    /// Through the feedback loop, a pass's first read of its attachment moves the image whole to
+    /// the feedback layout. An image with a storage view, at home in the general layout, which the
+    /// pass renders it in, has every level in one layout, and one image barrier moves both of its
+    /// levels; a shader-read image, at home shader-read-only and rendered in the attachment
+    /// layout, takes two, the rendered level's and the other's. Either way the level the pass does
+    /// not render keeps its texels through the move and back home, and every pixel of the
+    /// rendered one is the first draw's blue read plus the second's green.
+    #[test]
+    fn every_device_moves_an_image_its_pass_renders_at_home_to_the_loop_in_one_barrier() {
+        let Some(library) = examples() else {
+            return;
+        };
+        let plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        let own = descriptor(&library, "own_pixel_fragment", PixelFormat::RGBA8Unorm);
+        each_device("feedback_barriers", |name, _, device| {
+            if !device.core().feedback_loop {
+                println!("{name}: no feedback loop");
+                return;
+            }
+            (device.grant_indices(IndexClass::Texture, 4096, 4))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let plain = state(name, &device, &plain);
+            let reading = state(name, &device, &own);
+            let mut buffers = Buffers::new(&device);
+            // Two triangles over the whole target, blue and green, to add.
+            let whole = [-1.0, -1.0, 3.0, -1.0, -1.0, 3.0];
+            let positions = buffers.of(&device, &floats(&[whole; 2].concat()));
+            let colors: Vec<f32> = [BLUE, [0.0, 1.0, 0.0, 0.0]]
+                .iter()
+                .flat_map(|c| [*c; 3].concat())
+                .collect();
+            let colors = buffers.of(&device, &floats(&colors));
+            let queue = device.new_command_queue(4).expect("a queue");
+            // The second level's texels, each its own.
+            let side = SIDE / 2;
+            let kept: Vec<u8> = (0..side * side)
+                .flat_map(|at| [at as u8, 0x40, 0x80, 0xff])
+                .collect();
+            let (row, image) = (u64::from(side * 4), u64::from(side * side * 4));
+            let second = Region {
+                origin: [0; 3],
+                size: [side, side, 1],
+            };
+            let read_only = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
+            for (case, usage, index, images) in [
+                ("general", read_only | TextureUsage::SHADER_WRITE, 4096, 1),
+                ("shader-read", read_only, 4097, 2),
+            ] {
+                let mut d = TextureDescriptor::new(
+                    TextureType::Type2D,
+                    PixelFormat::RGBA8Unorm,
+                    SIDE,
+                    SIDE,
+                );
+                d.usage = usage;
+                d.storage_mode = StorageMode::Shared;
+                d.mipmap_level_count = 2;
+                let color = (device.new_texture(&d, Some(index)))
+                    .unwrap_or_else(|error| panic!("{name} {case}: {error}"));
+                let bytes = crate::HostBytes::from(&kept[..]);
+                (color.replace_region(second, 1, 0, bytes, row, image))
+                    .unwrap_or_else(|error| panic!("{name} {case}: {error}"));
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                let mut encoder = (command_buffer.render_command_encoder(&pass(&color, None)))
+                    .unwrap_or_else(|error| panic!("{name} {case}: {error}"));
+                let draw = |result: Result<(), Error>| {
+                    result.unwrap_or_else(|e| panic!("{name} {case}: {e}"))
+                };
+                draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
+                draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
+                draw(encoder.set_fragment_texture(Some(&color), 0));
+                draw(encoder.set_render_pipeline_state(&plain));
+                draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+                draw(encoder.memory_barrier());
+                draw(encoder.set_render_pipeline_state(&reading));
+                draw(encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
+                assert_eq!(
+                    encoder.feedback_images, images,
+                    "{name} {case}: the move's image barriers"
+                );
+                encoder.end_encoding();
+                run(name, &command_buffer);
+                let want = texels(|_, _| [0.0, 1.0, 1.0, 1.0]);
+                assert_eq!(
+                    read(&color, 4),
+                    want,
+                    "{name} {case}: the rendered level, blue read plus green"
+                );
+                let mut bytes = vec![0; kept.len()];
+                (color.get_bytes(&mut bytes, row, image, second, 1, 0)).expect("get_bytes");
+                assert_eq!(
+                    bytes, kept,
+                    "{name} {case}: the other level, kept through the move and back"
+                );
+                println!("{name} {case}: the move to the loop in {images} image barriers");
+            }
+        });
+    }
+
     /// Where device creation enabled the attachment feedback loop, every render pipeline takes the
     /// loop's colour flag, `VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT`: that of a
     /// fragment function that reads no texture as much as that of one that reads its pass's

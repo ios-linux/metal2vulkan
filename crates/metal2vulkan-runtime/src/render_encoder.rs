@@ -30,11 +30,12 @@
 //! to the feedback layout and back is from and to its home.
 //!
 //! Through the feedback loop: at the pass's first draw that reads the image, the rendering ends,
-//! one barrier moves the whole image to the feedback layout (its rendered level and layer from the
-//! attachment layout, the rest from home), and the rendering begins again with the attachment in
-//! that layout; the pass's second barrier moves the whole image home. While it is there, every
-//! draw of the pass reads the image's textures through their elements in that layout
-//! (`crate::arrays`). Every render pipeline is made with the feedback loop's colour flag
+//! one barrier moves the whole image to the feedback layout (where its home is shader-read-only,
+//! its rendered level and layer from the attachment layout and each range of the rest from home;
+//! where it renders at home, the whole image in one range), and the rendering begins again with
+//! the attachment in that layout; the pass's second barrier moves the whole image home. While it
+//! is there, every draw of the pass reads the image's textures through their elements in that
+//! layout (`crate::arrays`). Every render pipeline is made with the feedback loop's colour flag
 //! (`VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT`), so any draw may read an
 //! attachment in the feedback layout and a draw that reads none needs nothing set.
 //!
@@ -68,8 +69,11 @@
 //! query begins.
 //!
 //! A draw sets Metal's state as dynamic state: every state at the encoder's first draw, Metal's
-//! defaults where the encoder set none, and after that what changed. A viewport is Vulkan's with
-//! its height negated (from `y + height`), so framebuffer rows, the fragment position and
+//! defaults where the encoder set none, and after that what changed. A rendering the encoder ends
+//! and begins again changes none of it: Vulkan keeps a command buffer's bound pipeline, dynamic
+//! state, index and vertex bindings, descriptor sets and push bytes across its renderings, so the
+//! draw after records only what changed, as it would inside one rendering. A viewport is Vulkan's
+//! with its height negated (from `y + height`), so framebuffer rows, the fragment position and
 //! derivatives follow Metal's clip space, whose y points up; Metal's front-facing winding is then
 //! Vulkan's front face of the same name. Metal clips a draw to the pixels its viewport covers, so
 //! the scissor is Metal's rectangle cut to those pixels.
@@ -835,6 +839,9 @@ pub struct RenderCommandEncoder {
     /// Index buffer bind commands emitted by this encoder.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) index_binds: usize,
+    /// Image barriers the moves to the feedback layout recorded in this encoder.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) feedback_images: usize,
     /// Topology and primitive restart commands emitted by this encoder.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd), feature = "experimental-gpu-tests"))]
     pub(crate) assembly_commands: [usize; 2],
@@ -951,6 +958,8 @@ impl CommandBuffer {
                     vertex_checks: 0,
                     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
                     index_binds: 0,
+                    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                    feedback_images: 0,
                     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd), feature = "experimental-gpu-tests"))]
                     assembly_commands: [0; 2],
                     visibility,
@@ -2125,15 +2134,10 @@ impl RenderCommandEncoder {
     /// begins again with their attachments in that layout.
     fn feedback_moves(&mut self, moves: Vec<Move>) -> Result<(), Error> {
         let looped = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
-        let mut images = Vec::new();
-        for m in &moves {
-            let Moved {
-                image, whole, home, ..
-            } = m.moved;
-            images.push(layout_barrier(image, m.rendered, m.from, looped));
-            for range in around(whole, m.rendered) {
-                images.push(layout_barrier(image, range, home, looped));
-            }
+        let images = feedback_barriers(&moves);
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        {
+            self.feedback_images += images.len();
         }
         for t in self.pass.colors.iter_mut().flatten() {
             if (moves.iter()).any(|m| m.moved.hazard == t.texture.hazard_id()) {
@@ -2151,7 +2155,8 @@ impl RenderCommandEncoder {
             let memory = [memory_barrier(Reach::Commands)];
             // SAFETY: the command buffer records outside any rendering; each range is in the
             // layout it moves from: the attachment's in the layout the pass rendered it in, the
-            // rest of the image at home.
+            // rest of the image at home, and a whole image at home where the pass renders it
+            // there (`feedback_barriers`).
             unsafe {
                 core.device.cmd_pipeline_barrier2(
                     command,
@@ -4142,6 +4147,14 @@ impl RenderCommandEncoder {
     /// rendering again, loading what it stored; the rendering's draws since it began are
     /// unwritten again. Counted in
     /// [`Metrics::rendering_interrupts`](crate::Metrics::rendering_interrupts).
+    ///
+    /// The draw state stays as it was: Vulkan keeps a command buffer's bound graphics pipeline,
+    /// its dynamic state, its index and vertex bindings, its descriptor sets and its push bytes
+    /// across `vkCmdEndRendering` and `vkCmdBeginRendering`, and what `record` records (barriers,
+    /// copies, clears of images and dispatches at the compute bind point, whose pipeline, sets and
+    /// push bytes the command buffer's own records track) sets none of the graphics state. What
+    /// the command buffer last recorded of it (`Building`) holds still, so the next draw records
+    /// only what changed.
     fn interrupt(
         &mut self,
         record: impl FnOnce(&mut Building, &Core) -> Result<(), Error>,
@@ -4157,21 +4170,6 @@ impl RenderCommandEncoder {
         // into while the encoder holds it.
         unsafe { core.device.cmd_end_rendering(self.command) };
         building.count(Metric::RenderingInterrupts);
-        building.index_binding = None;
-        building.single_viewport = None;
-        building.single_scissor = None;
-        building.cull_mode = None;
-        building.front_face = None;
-        building.assembly = None;
-        building.bias_enabled = None;
-        building.bias_factors = None;
-        building.blend_constants = None;
-        building.depth = None;
-        building.stencil_enabled = None;
-        building.stencil_faces = None;
-        building.stencil_references = None;
-        self.dirty |=
-            DEPTH | STENCIL | VIEWPORT | SCISSOR | CULL | FRONT | REFERENCE | BIAS | BLEND;
         let recorded = record(building, core);
         // SAFETY: the command buffer records outside any rendering and keeps each attachment's
         // texture until it retires; each attachment stays in the layout the pass renders it in,
@@ -4307,6 +4305,10 @@ impl RenderCommandEncoder {
 #[cfg(test)]
 #[path = "tests/render_offsets.rs"]
 mod offset_tests;
+
+#[cfg(test)]
+#[path = "tests/feedback_barriers.rs"]
+mod feedback_barrier_tests;
 
 impl Drop for RenderCommandEncoder {
     fn drop(&mut self) {
@@ -4722,6 +4724,30 @@ fn region(area: &Area, aspects: vk::ImageAspectFlags) -> vk::ImageCopy {
             depth: 1,
         },
     }
+}
+
+/// The image barriers that move each image of `moves` whole to the feedback layout. Where the pass
+/// renders the attachment at home, every level and layer of the image is in that one layout, and
+/// one barrier of the whole image moves it; else one moves the attachment's level and layers from
+/// the layout the pass renders them in, and one each range of the rest of the image from home
+/// (`around`).
+fn feedback_barriers(moves: &[Move]) -> Vec<vk::ImageMemoryBarrier2<'static>> {
+    let looped = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
+    let mut images = Vec::with_capacity(moves.len());
+    for m in moves {
+        let Moved {
+            image, whole, home, ..
+        } = m.moved;
+        if m.from == home {
+            images.push(layout_barrier(image, whole, home, looped));
+            continue;
+        }
+        images.push(layout_barrier(image, m.rendered, m.from, looped));
+        for range in around(whole, m.rendered) {
+            images.push(layout_barrier(image, range, home, looped));
+        }
+    }
+    images
 }
 
 /// `whole` but `rendered`, one level and its layers: at most four ranges.
