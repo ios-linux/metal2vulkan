@@ -1946,10 +1946,7 @@ impl Counters {
     }
 
     pub(crate) fn retained_import(&self) {
-        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *ENABLED.get_or_init(|| std::env::var("MTLVK_COPY_STATS").as_deref() == Ok("1")) {
-            self.atomics.retained_import_hits.fetch_add(1, Relaxed);
-        }
+        self.atomics.retained_import_hits.fetch_add(1, Relaxed);
     }
 
     /// Records a leading imported buffer-to-image copy elided by a full-subresource clear.
