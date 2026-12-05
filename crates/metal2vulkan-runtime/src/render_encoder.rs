@@ -2814,12 +2814,13 @@ impl RenderCommandEncoder {
         // copies what it reads into the shadow again.
         if !draws.fetched.is_empty() && self.drew {
             self.owed = true;
-            let fetched: Vec<u32> = (draws.fetched.iter())
-                .filter_map(|&color| self.pass.colors.get(color as usize)?.as_ref())
-                .map(|target| target.texture.hazard_id())
-                .collect();
-            for shadowed in (self.shadowed.iter_mut()).filter(|s| fetched.contains(&s.hazard)) {
-                shadowed.held.clear();
+            let colors = &self.pass.colors;
+            for shadowed in &mut self.shadowed {
+                let mut fetched = (draws.fetched.iter())
+                    .filter_map(|&color| colors.get(color as usize)?.as_ref());
+                if fetched.any(|target| target.texture.hazard_id() == shadowed.hazard) {
+                    shadowed.held.clear();
+                }
             }
         }
         let reads = match self.facts.attachments {

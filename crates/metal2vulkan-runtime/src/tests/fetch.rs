@@ -296,6 +296,52 @@ mod on_device {
         });
     }
 
+    /// Two consecutive fetches must see the same bytes as one fetch cleared to the first
+    /// draw's result. The second draw owes the usual feedback barrier or shadow copy.
+    #[test]
+    fn a_second_fetch_reads_the_first_draws_exact_rgba_bytes() {
+        let Some(d) = fetching(
+            "exf_fetch_count",
+            "exf_fetch_count",
+            PixelFormat::RGBA32Uint,
+        ) else {
+            return;
+        };
+        each_device("fetch", |name, _, device| {
+            if !device.core().attachment_reads {
+                return;
+            }
+            (device.grant_indices(IndexClass::Texture, 4096, 2))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let state = state(name, &device, &d);
+            let queue = device.new_command_queue(4).expect("a queue");
+            let render = |index, draws, rgba: [f64; 4]| {
+                let color = readable(&device, PixelFormat::RGBA32Uint, 1, index);
+                let [red, green, blue, alpha] = rgba;
+                let clear = ClearColor {
+                    red,
+                    green,
+                    blue,
+                    alpha,
+                };
+                let (result, counts) =
+                    pass_of((name, &device, &queue), &state, &color, clear, draws);
+                result.unwrap_or_else(|error| panic!("{name}: {error}"));
+                (read(&color, 16), counts)
+            };
+            // The shader writes 3 * channel + (1, 2, 3, 4).
+            let (actual, two) = render(4096, 2, [2.0, 3.0, 5.0, 7.0]);
+            let (reference, one) = render(4097, 1, [7.0, 11.0, 18.0, 25.0]);
+            let pixel: Vec<_> = [22u32, 35, 57, 79]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            assert_eq!(actual, pixel.repeat((SIDE * SIDE) as usize), "{name}");
+            assert_eq!(actual, reference, "{name}");
+            assert_eq!(less(two, one), more(device.core().feedback_loop, 2, 16).0);
+        });
+    }
+
     /// The texels `exf_fetch_count` leaves after `draws` draws over a target cleared to
     /// `(0, 0, 0, 1)`: `c * 3^N + (k + 1)(3^N - 1) / 2` in channel `k`, every texel.
     fn counted_texels(draws: u32) -> Vec<u8> {
