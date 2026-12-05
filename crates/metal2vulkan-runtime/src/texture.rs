@@ -2084,6 +2084,27 @@ impl Device {
                     .exported_over(&texture.inner, &copy, Arc::clone(addressed));
             }
         }
+        if let Some(diag) = core.counters.surface_diagnostics() {
+            if let Some(named) = texture
+                .inner
+                .named
+                .as_ref()
+                .filter(|named| named.form != Form::Managed)
+            {
+                let (block, copy) = named.buffer.held();
+                diag.created(crate::surface_diag::Key {
+                    width: d.width,
+                    height: d.height,
+                    format: d.pixel_format.as_raw(),
+                    usage_bits: d.usage.as_raw(),
+                    import: crate::surface_diag::ImportKind::of(block.memory.own, copy.is_some()),
+                    cause: match named.form {
+                        Form::Copied(cause) => Some(cause),
+                        _ => None,
+                    },
+                });
+            }
+        }
         Ok(texture)
     }
 }
@@ -5188,6 +5209,16 @@ impl Texture {
         TextureObject::descriptor(self)
     }
 
+    /// No Metal counterpart: the payload bytes of a full level-zero two-dimensional blit,
+    /// excluding row padding. Returns `None` if the texture has no buffer-copy unit.
+    pub fn surface_diagnostic_blit_bytes(&self) -> Option<u64> {
+        let unit = self.unit()?;
+        let d = self.descriptor();
+        u64::from(d.width.div_ceil(unit.block[0]))
+            .checked_mul(u64::from(d.height.div_ceil(unit.block[1])))?
+            .checked_mul(u64::from(unit.bytes))
+    }
+
     /// No Metal counterpart: the static note of a read, sample or gather of its texels, where its
     /// own pixel format is block-compressed ([`PrecisionNote::CompressedTexelDecode`]: a texel is
     /// the device's decode of its blocks, where Metal interpolates with 6-bit weights); `None` for
@@ -6533,6 +6564,9 @@ pub(crate) trait TextureObject {
             class: device_copy.is_none().then_some(block.memory.class),
             imported: device_copy.is_none() && block.memory.imported(),
             exported: device_copy.is_none() && block.memory.exported(),
+            diagnostic_import: inner.core.counters.surface_diagnostics().map(|_| {
+                crate::surface_diag::ImportKind::of(block.memory.own, device_copy.is_some())
+            }),
             kind: OverCopyKind {
                 cause,
                 pixel_format: d.pixel_format,
@@ -7037,6 +7071,7 @@ pub(crate) struct OverCopy {
     /// The bytes shaders reach are in an exported block, whose copies in wait for an event that
     /// changes them (`crate::over::ExportedOvers`).
     pub(crate) exported: bool,
+    pub(crate) diagnostic_import: Option<crate::surface_diag::ImportKind>,
     /// Why the texture is not in place (the pair of [`Metrics`](crate::Metrics) its copies count
     /// in too), and its pixel format, size and usage: the kind its copies name
     /// ([`Counters::over_copy_kinds`]).

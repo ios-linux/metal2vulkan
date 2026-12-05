@@ -451,6 +451,9 @@ pub struct DeviceOptions {
     /// goes out, and its unmap before the allocation is freed. `None` where the consumer keeps no
     /// mapping of its own.
     pub block_mappings: Option<Arc<dyn BlockMappings>>,
+    /// No Metal counterpart: log external image capabilities and bounded copy diagnostics for
+    /// textures over buffers. Defaults to false. This does not affect memory or texture choices.
+    pub surface_diagnostics: bool,
     /// Device extensions the consumer uses beyond the floor's, each enabled where the device
     /// offers it and the features the consumer needs ([`Device::extensions`]).
     pub extensions: Vec<DeviceExtension>,
@@ -750,7 +753,13 @@ impl Device {
         let max_allocations = properties.properties.limits.max_memory_allocation_count;
         let granularity = properties.properties.limits.buffer_image_granularity;
         let atom = properties.properties.limits.non_coherent_atom_size;
-        let counters = Counters::new();
+        let surface_versions = options
+            .surface_diagnostics
+            .then(|| (properties.properties.api_version, properties.properties.driver_version));
+        let mut counters = Counters::new();
+        if surface_versions.is_some() {
+            counters.enable_surface_diagnostics();
+        }
         let caches = Caches::new(
             options.pipeline_cache_dir.as_deref(),
             (options.pipeline_cache_cap).unwrap_or(cache::DEFAULT_CAP),
@@ -990,6 +999,15 @@ impl Device {
         lock(&device.shared.threads).submit = Some(submit);
         let complete = spawn("m2v-complete", core, Role::Complete, complete::run)?;
         lock(&device.shared.threads).complete = Some(complete);
+        if let Some(versions) = surface_versions {
+            crate::surface_diag::log_capabilities(
+                core.instance.vk(),
+                core.physical,
+                &listed,
+                &core.extensions,
+                versions,
+            );
+        }
         Ok(device)
     }
 
@@ -1144,6 +1162,15 @@ impl Device {
     /// device is torn down.
     pub fn counters(&self) -> Counters {
         self.shared.core.counters.clone()
+    }
+
+    /// No Metal counterpart: log the current surface diagnostics if enabled at device creation.
+    /// Pass false for a cumulative snapshot, or true at process shutdown to emit the final report
+    /// once without relying on the last device handle being dropped.
+    pub fn log_surface_diagnostics(&self, final_report: bool) {
+        if let Some(diag) = self.shared.core.counters.surface_diagnostics() {
+            diag.report(final_report);
+        }
     }
 
     /// No Metal counterpart (x86Sim): forgets the compiled contents, compute and render, that no
@@ -1887,6 +1914,9 @@ impl Drop for Shared {
 impl Drop for Core {
     fn drop(&mut self) {
         self.wait_idle();
+        if let Some(diag) = self.counters.surface_diagnostics() {
+            diag.report(true);
+        }
         // The stage entries go with the core.
         self.counters.set(Gauge::StageEntries, 0);
         self.counters.set(Gauge::StageEntryBytes, 0);

@@ -747,6 +747,7 @@ pub(crate) mod event_step {
 
 #[derive(Default)]
 struct Atomics {
+    surface_diagnostics: Option<Box<crate::surface_diag::SurfaceDiagnostics>>,
     /// [`Gauges::threads`]: each slot a running thread's id, 0 where none holds it.
     threads: [AtomicU64; THREADS],
     submissions: AtomicU64,
@@ -1049,6 +1050,17 @@ impl Counters {
         Counters {
             atomics: Arc::default(),
         }
+    }
+
+    /// Called at device creation before any reference to the counters is shared.
+    pub(crate) fn enable_surface_diagnostics(&mut self) {
+        Arc::get_mut(&mut self.atomics)
+            .expect("new device counters")
+            .surface_diagnostics = Some(Box::default());
+    }
+
+    pub(crate) fn surface_diagnostics(&self) -> Option<&crate::surface_diag::SurfaceDiagnostics> {
+        self.atomics.surface_diagnostics.as_deref()
     }
 
     /// Counts one more of `metric`.
