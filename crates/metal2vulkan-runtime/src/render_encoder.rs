@@ -826,6 +826,9 @@ pub struct RenderCommandEncoder {
     /// Index buffer bind commands emitted by this encoder.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) index_binds: usize,
+    /// Topology and primitive restart commands emitted by this encoder.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd), feature = "experimental-gpu-tests"))]
+    pub(crate) assembly_commands: [usize; 2],
     /// The topology and primitive restart the last draw set.
     topology: Option<(vk::PrimitiveTopology, bool)>,
     /// The pass's visibility result buffer and its `visibilityResultType`.
@@ -942,6 +945,8 @@ impl CommandBuffer {
                     index_binding: None,
                     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
                     index_binds: 0,
+                    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd), feature = "experimental-gpu-tests"))]
+                    assembly_commands: [0; 2],
                     topology: None,
                     visibility,
                     results: Results::default(),
@@ -4009,7 +4014,19 @@ impl RenderCommandEncoder {
             }
             if topology_changed {
                 device.cmd_set_primitive_topology(command, topology);
-                device.cmd_set_primitive_restart_enable(command, restart);
+                #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd), feature = "experimental-gpu-tests"))]
+                {
+                    self.assembly_commands[0] += 1;
+                }
+                // Every render pipeline keeps restart dynamic. A change between two lists
+                // or between two strips preserves the enable already recorded.
+                if self.topology.is_none_or(|(_, previous)| previous != restart) {
+                    device.cmd_set_primitive_restart_enable(command, restart);
+                    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd), feature = "experimental-gpu-tests"))]
+                    {
+                        self.assembly_commands[1] += 1;
+                    }
+                }
                 self.topology = Some((topology, restart));
             }
             // A pass's own sample locations, once, before its first draw: the dynamic state of

@@ -1395,6 +1395,109 @@ pub(crate) mod on_device {
         });
     }
 
+    /// Lists share restart disabled, strips share restart enabled, including across binds.
+    #[cfg(feature = "experimental-gpu-tests")]
+    #[test]
+    fn every_device_records_only_changed_primitive_restart() {
+        use crate::PrimitiveType::{Line, LineStrip, Triangle, TriangleStrip};
+        use metal2vulkan::metal::BlendFactor;
+
+        let library = examples().expect("the runtime examples fixture");
+        let plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        let mut tinted = plain.clone();
+        let attachment = tinted.color_attachments[0].as_mut().expect("color zero");
+        attachment.blending_enabled = true;
+        attachment.source_rgb_blend_factor = BlendFactor::BlendColor;
+        each_device("primitive_restart", |name, _, device| {
+            let plain = state(name, &device, &plain);
+            let tinted = state(name, &device, &tinted);
+            let mut buffers = Buffers::new(&device);
+            let (positions, colors) = vertices(&device, &mut buffers);
+            // Neither side of the restart contains a complete triangle.
+            let indices = buffers.of(&device, &[6, 0, 7, 0, 255, 255, 8, 0]);
+            let color = target(
+                &device,
+                PixelFormat::RGBA8Unorm,
+                TextureUsage::RENDER_TARGET,
+            );
+            let queue = device.new_command_queue(2).expect("a queue");
+            let cb = queue.command_buffer().expect("a command buffer");
+            let mut pass = pass(&color, None);
+            let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
+            let kinds = [
+                Triangle,
+                Line,
+                Triangle,
+                TriangleStrip,
+                LineStrip,
+                TriangleStrip,
+                TriangleStrip,
+                Triangle,
+            ];
+            for y in [0u32, SIDE / 2] {
+                let mut encoder = cb.render_command_encoder(&pass).expect("a render encoder");
+                draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
+                draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
+                encoder.set_blend_color(0.0, 1.0, 0.0, 1.0);
+                let mut paired_commands = 0usize;
+                for (x, kind) in kinds.iter().copied().enumerate() {
+                    draw(
+                        encoder.set_render_pipeline_state(if (x % 2 == 0) == (y == 0) {
+                            &tinted
+                        } else {
+                            &plain
+                        }),
+                    );
+                    encoder.set_scissor_rect(ScissorRect {
+                        x: x as u64,
+                        y: u64::from(y),
+                        width: 1,
+                        height: u64::from(SIDE / 2),
+                    });
+                    if x == 5 {
+                        let indexed = IndexBuffer {
+                            buffer: &indices,
+                            offset: 0,
+                            index_type: IndexType::UInt16,
+                        };
+                        draw(encoder.draw_indexed_primitives(kind, 4, indexed, 1, 0, 0));
+                    } else if matches!(kind, Line | LineStrip) {
+                        // Vertices 5 and 6 form a line outside this column.
+                        draw(encoder.draw_primitives(kind, 5, 2, 1, 0));
+                    } else {
+                        draw(encoder.draw_primitives(kind, 6, 3, 1, 0));
+                    }
+                    if x == 0 || kinds[x - 1] != kind {
+                        paired_commands += 2;
+                    }
+                    let enables = [1usize, 1, 1, 2, 2, 2, 2, 3][x];
+                    assert_eq!(
+                        encoder.assembly_commands,
+                        [paired_commands / 2, enables],
+                        "{name}: ({x}, {y})"
+                    );
+                }
+                assert_eq!(
+                    (
+                        paired_commands,
+                        encoder.assembly_commands.iter().sum::<usize>()
+                    ),
+                    (14, 10)
+                );
+                encoder.end_encoding();
+                pass.color_attachments[0].load_action = crate::LoadAction::Load;
+            }
+            run(name, &cb);
+            let want = texels(|x, y| match x {
+                0 | 2 | 6 if y < SIDE / 2 => GREEN,
+                3 | 7 if y >= SIDE / 2 => GREEN,
+                0 | 2 | 3 | 6 | 7 => WHITE,
+                _ => BLACK,
+            });
+            assert_eq!(read(&color, 4), want, "{name}: RGBA bytes");
+        });
+    }
+
     /// Alternate plain and green-tinted pipelines while repeating both facing setters.
     #[test]
     fn every_device_records_only_changed_triangle_facing() {
