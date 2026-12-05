@@ -768,12 +768,10 @@ impl Device {
         let atom = properties.properties.limits.non_coherent_atom_size;
         let counters = Counters::new();
         #[cfg(feature = "surface-diag")]
-        let surface_versions = options.surface_diagnostics.then(|| {
-            (
-                properties.properties.api_version,
-                properties.properties.driver_version,
-            )
-        });
+        let surface_versions = options.surface_diagnostics.then_some((
+            properties.properties.api_version,
+            properties.properties.driver_version,
+        ));
         #[cfg(feature = "surface-diag")]
         let counters = {
             let mut counters = counters;
