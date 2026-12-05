@@ -800,10 +800,6 @@ pub struct RenderCommandEncoder {
     /// The depth bias's constant, slope scale and clamp, Metal's `depthBias`, `slopeScale` and
     /// `clamp`.
     depth_bias: [f32; 3],
-    /// Whether the last draw recorded the depth bias enabled.
-    biased: Option<bool>,
-    /// Bias factors changed before a draw with depth bias disabled.
-    bias_pending: bool,
     /// Depth bias factor and enable commands emitted by this encoder.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) bias_commands: [usize; 2],
@@ -925,8 +921,6 @@ impl CommandBuffer {
                     line_width: 1.0,
                     raster,
                     depth_bias: [0.0; 3],
-                    biased: None,
-                    bias_pending: false,
                     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
                     bias_commands: [0; 2],
                     hidden: false,
@@ -3324,8 +3318,10 @@ impl RenderCommandEncoder {
             building.cull_mode = None;
             building.front_face = None;
             building.assembly = None;
+            building.bias_enabled = None;
+            building.bias_factors = None;
             self.references.last = None;
-            self.dirty |= VIEWPORT | SCISSOR | CULL | FRONT | REFERENCE;
+            self.dirty |= VIEWPORT | SCISSOR | CULL | FRONT | REFERENCE | BIAS;
         }
         // After a draw by bits, the push bytes keep every fragment again, and the next draw
         // records the encoder's tests and reference where they differ from the last draw's.
@@ -4011,8 +4007,7 @@ impl RenderCommandEncoder {
                 .assembly
                 .is_none_or(|(previous, _)| previous != topology);
             if dirty & BIAS != 0 || topology_changed {
-                // Metal biases triangles alone. Keep changed factors pending through draws
-                // with bias disabled, including a line drawn with nonzero factors.
+                // Metal biases triangles alone. Disabled draws preserve the recorded factors.
                 let [constant, slope, clamp] = self.depth_bias;
                 let triangles = !matches!(
                     topology,
@@ -4021,18 +4016,18 @@ impl RenderCommandEncoder {
                         | vk::PrimitiveTopology::POINT_LIST
                 );
                 let biased = triangles && (constant != 0.0 || slope != 0.0);
-                self.bias_pending |= dirty & BIAS != 0;
-                if biased && self.bias_pending {
+                let factors = [constant, clamp, slope].map(f32::to_bits);
+                if biased && building.bias_factors != Some(factors) {
                     device.cmd_set_depth_bias(command, constant, clamp, slope);
-                    self.bias_pending = false;
+                    building.bias_factors = Some(factors);
                     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
                     {
                         self.bias_commands[0] += 1;
                     }
                 }
-                if self.biased != Some(biased) {
+                if building.bias_enabled != Some(biased) {
                     device.cmd_set_depth_bias_enable(command, biased);
-                    self.biased = Some(biased);
+                    building.bias_enabled = Some(biased);
                     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
                     {
                         self.bias_commands[1] += 1;
@@ -4131,8 +4126,10 @@ impl RenderCommandEncoder {
         building.cull_mode = None;
         building.front_face = None;
         building.assembly = None;
+        building.bias_enabled = None;
+        building.bias_factors = None;
         self.references.last = None;
-        self.dirty |= VIEWPORT | SCISSOR | CULL | FRONT | REFERENCE;
+        self.dirty |= VIEWPORT | SCISSOR | CULL | FRONT | REFERENCE | BIAS;
         let recorded = record(building, core);
         // SAFETY: the command buffer records outside any rendering and keeps each attachment's
         // texture until it retires; each attachment stays in the layout the pass renders it in,

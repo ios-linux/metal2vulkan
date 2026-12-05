@@ -278,6 +278,9 @@ pub(crate) struct Building {
     /// Last dynamic triangle-facing commands recorded in this segment.
     pub(crate) cull_mode: Option<vk::CullModeFlags>,
     pub(crate) front_face: Option<vk::FrontFace>,
+    /// Last recorded depth bias enable and factor bits (constant, clamp, slope).
+    pub(crate) bias_enabled: Option<bool>,
+    pub(crate) bias_factors: Option<[u32; 3]>,
     /// Primitive topology and restart enable last recorded in this segment.
     pub(crate) assembly: Option<(vk::PrimitiveTopology, bool)>,
     /// Index buffer, resolved byte offset and type last bound in this segment's command buffer.
@@ -540,6 +543,8 @@ impl CommandBuffer {
                         cull_mode: None,
                         front_face: None,
                         assembly: None,
+                        bias_enabled: None,
+                        bias_factors: None,
                         index_binding: None,
                         vertex: Vec::new(),
                         tally: Tally::default(),
@@ -1178,6 +1183,8 @@ impl Building {
         self.cull_mode = None;
         self.front_face = None;
         self.assembly = None;
+        self.bias_enabled = None;
+        self.bias_factors = None;
         self.index_binding = None;
         self.vertex.clear();
         Ok(command)

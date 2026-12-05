@@ -1729,6 +1729,103 @@ pub(crate) mod on_device {
         });
     }
 
+    #[cfg(all(feature = "experimental-gpu-tests", m2v_cpu_icd))]
+    #[test]
+    fn every_device_reuses_depth_bias_across_render_passes() {
+        let library = examples().expect("the runtime examples fixture");
+        let mut desc = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        desc.depth_format = Some(PixelFormat::Depth32Float);
+        each_device("depth_bias_across_render_passes", |name, _, device| {
+            let pipeline = state(name, &device, &desc);
+            let mut tests = DepthStencilDescriptor::default();
+            tests.depth_compare_function = CompareFunction::Less;
+            let tests = device.new_depth_stencil_state(&tests);
+            let mut buffers = Buffers::new(&device);
+            let (positions, colors) = vertices(&device, &mut buffers);
+            let queue = device.new_command_queue(2).expect("a queue");
+            let render = |fresh: bool| {
+                let color = target(
+                    &device,
+                    PixelFormat::RGBA8Unorm,
+                    TextureUsage::RENDER_TARGET,
+                );
+                let mut pass = pass(&color, None);
+                pass.depth_attachment.texture = Some(target(
+                    &device,
+                    PixelFormat::Depth32Float,
+                    TextureUsage::RENDER_TARGET,
+                ));
+                pass.depth_attachment.load_action = crate::LoadAction::Clear;
+                pass.depth_attachment.clear_depth = 0.28125;
+                let cb = queue.command_buffer().expect("a command buffer");
+                let event = device.new_event().expect("an event");
+                let mut total = [0; 2];
+                for x in 0..SIDE {
+                    if x > 0 && (fresh || x == 4) {
+                        cb.encode_signal_event(&event, u64::from(x)).unwrap();
+                    }
+                    let mut encoder = cb.render_command_encoder(&pass).expect("a render encoder");
+                    encoder.set_render_pipeline_state(&pipeline).unwrap();
+                    encoder.set_depth_stencil_state(Some(&tests)).unwrap();
+                    encoder.set_vertex_buffer(Some(&positions), 0, 0).unwrap();
+                    encoder.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
+                    encoder
+                        .set_viewport(Viewport {
+                            origin_x: 0.0,
+                            origin_y: 0.0,
+                            width: f64::from(SIDE),
+                            height: f64::from(SIDE),
+                            znear: 0.25,
+                            zfar: 1.0,
+                        })
+                        .unwrap();
+                    encoder.set_scissor_rect(ScissorRect {
+                        x: u64::from(x),
+                        y: 0,
+                        width: 1,
+                        height: u64::from(SIDE),
+                    });
+                    match x {
+                        2 | 6 => {} // New encoders default to disabled.
+                        0 | 1 => encoder.set_depth_bias(8_388_608.0, 0.0, 0.0625),
+                        _ => encoder.set_depth_bias(8_388_608.0, 0.0, 0.015625),
+                    }
+                    encoder
+                        .draw_primitives(PrimitiveType::Triangle, 6, 3, 1, 0)
+                        .unwrap();
+                    let counts = encoder.bias_commands;
+                    assert_eq!(
+                        counts,
+                        [
+                            usize::from(if fresh {
+                                !matches!(x, 2 | 6)
+                            } else {
+                                matches!(x, 0 | 3 | 4)
+                            }),
+                            usize::from(fresh || matches!(x, 0 | 2 | 3 | 4 | 6 | 7)),
+                        ],
+                        "{name}: column {x}, fresh={fresh}"
+                    );
+                    total[0] += counts[0];
+                    total[1] += counts[1];
+                    encoder.end_encoding();
+                    pass.color_attachments[0].load_action = crate::LoadAction::Load;
+                }
+                run(name, &cb);
+                (total, read(&color, 4))
+            };
+            let (before, reference) = render(true);
+            let (after, pixels) = render(false);
+            assert_eq!((before, after), ([6, 8], [3, 6]), "{name}: bias commands");
+            assert_eq!(pixels, reference, "{name}: RGBA against fresh segments");
+            assert_eq!(
+                pixels,
+                texels(|x, _| if x < 2 { BLACK } else { WHITE }),
+                "{name}: RGBA bytes"
+            );
+        });
+    }
+
     /// Bias moves white triangles across the depth threshold in selected columns.
     #[test]
     fn every_device_records_depth_bias_only_when_needed() {
