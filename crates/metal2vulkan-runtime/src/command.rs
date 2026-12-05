@@ -253,6 +253,7 @@ pub(crate) struct Building {
     /// Whether the first command buffer began: the pair was taken, and where one was, the start
     /// timestamp recorded.
     started: bool,
+    pub(crate) may_use_unbound_memory: bool,
     /// Its pair of timestamp queries, from its first record; None before it and where it runs
     /// untimed.
     stamps: Option<Pair>,
@@ -523,6 +524,18 @@ impl Pending {
     }
 }
 
+/// Shared memory explicitly retained by a recorded command buffer.
+pub struct RetainedSharedRanges(Vec<coherence::Range>);
+
+impl RetainedSharedRanges {
+    /// Whether a buffer overlaps retained shared storage, or cannot be classified.
+    pub fn may_touch(&self, buffer: &Buffer) -> bool {
+        buffer.shared_range(1).is_none_or(|range| {
+            self.0.iter().any(|retained| retained.intersects(range))
+        })
+    }
+}
+
 impl CommandBuffer {
     /// A new command buffer of `queue`, which counted it live, keeping its objects in `kept`,
     /// empty, the lists of a retired one where the queue had them.
@@ -561,6 +574,7 @@ impl CommandBuffer {
                             completed: Vec::new(),
                         },
                         started: false,
+                        may_use_unbound_memory: false,
                         stamps: None,
                         owed: None,
                         owed_all: false,
@@ -612,6 +626,22 @@ impl CommandBuffer {
     fn building<R>(&self, f: impl FnOnce(&mut Building) -> Result<R, Error>) -> Result<R, Error> {
         let mut state = self.state();
         f(state.open()?)
+    }
+
+    /// Shared storage retained by buffers, textures and heaps in this recording.
+    /// Returns `None` if a draw or dispatch can access storage through an unbound address.
+    /// The caller must take this snapshot after encoding and before committing.
+    pub fn retained_shared_ranges(&self) -> Result<Option<RetainedSharedRanges>, Error> {
+        self.building(|building| {
+            if building.may_use_unbound_memory {
+                return Ok(None);
+            }
+            let gpu = &building.gpu;
+            let ranges = Ranges::of(&gpu.kept, &gpu.blocks, &coherence::Writes::default(), 1);
+            Ok(Some(RetainedSharedRanges(
+                ranges.map_or_else(Vec::new, |ranges| ranges.reached),
+            )))
+        })
     }
 
     /// Takes what is being recorded for an encoder, until [`close_encoder`](Self::close_encoder).
