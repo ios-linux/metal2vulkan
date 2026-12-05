@@ -802,6 +802,11 @@ pub struct RenderCommandEncoder {
     depth_bias: [f32; 3],
     /// Whether the last draw recorded the depth bias enabled.
     biased: bool,
+    /// Bias factors changed before a draw with depth bias disabled.
+    bias_pending: bool,
+    /// Depth bias factor and enable commands emitted by this encoder.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) bias_commands: [usize; 2],
     /// Whether the last draw recorded an empty scissor, for points it does not rasterize
     /// ([`RenderCommandEncoder::draw_primitives`]).
     hidden: bool,
@@ -922,6 +927,9 @@ impl CommandBuffer {
                     raster,
                     depth_bias: [0.0; 3],
                     biased: false,
+                    bias_pending: false,
+                    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                    bias_commands: [0; 2],
                     hidden: false,
                     recorded: None,
                     dirty: ALL,
@@ -3971,23 +3979,37 @@ impl RenderCommandEncoder {
                     self.blend_commands += 1;
                 }
             }
-            // Metal biases triangles alone, where the bias or the slope scale is not zero.
-            let [constant, slope, clamp] = self.depth_bias;
-            let triangles = !matches!(
-                topology,
-                vk::PrimitiveTopology::LINE_LIST
-                    | vk::PrimitiveTopology::LINE_STRIP
-                    | vk::PrimitiveTopology::POINT_LIST
-            );
-            let biased = triangles && (constant != 0.0 || slope != 0.0);
-            if dirty & BIAS != 0 {
-                device.cmd_set_depth_bias(command, constant, clamp, slope);
+            let topology_changed = self.topology != Some((topology, restart));
+            if dirty & BIAS != 0 || topology_changed {
+                // Metal biases triangles alone. Keep changed factors pending through draws
+                // with bias disabled, including a line drawn with nonzero factors.
+                let [constant, slope, clamp] = self.depth_bias;
+                let triangles = !matches!(
+                    topology,
+                    vk::PrimitiveTopology::LINE_LIST
+                        | vk::PrimitiveTopology::LINE_STRIP
+                        | vk::PrimitiveTopology::POINT_LIST
+                );
+                let biased = triangles && (constant != 0.0 || slope != 0.0);
+                self.bias_pending |= dirty & BIAS != 0;
+                if biased && self.bias_pending {
+                    device.cmd_set_depth_bias(command, constant, clamp, slope);
+                    self.bias_pending = false;
+                    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                    {
+                        self.bias_commands[0] += 1;
+                    }
+                }
+                if self.topology.is_none() || biased != self.biased {
+                    device.cmd_set_depth_bias_enable(command, biased);
+                    self.biased = biased;
+                    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                    {
+                        self.bias_commands[1] += 1;
+                    }
+                }
             }
-            if dirty & BIAS != 0 || biased != self.biased {
-                device.cmd_set_depth_bias_enable(command, biased);
-                self.biased = biased;
-            }
-            if self.topology != Some((topology, restart)) {
+            if topology_changed {
                 device.cmd_set_primitive_topology(command, topology);
                 device.cmd_set_primitive_restart_enable(command, restart);
                 self.topology = Some((topology, restart));

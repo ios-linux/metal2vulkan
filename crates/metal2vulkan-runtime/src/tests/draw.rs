@@ -1462,6 +1462,95 @@ pub(crate) mod on_device {
         });
     }
 
+    /// Bias moves white triangles across the depth threshold in selected columns.
+    #[test]
+    fn every_device_records_depth_bias_only_when_needed() {
+        use metal2vulkan::metal::BlendFactor;
+
+        let library = examples().expect("the runtime examples fixture");
+        let mut plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        plain.depth_format = Some(PixelFormat::Depth32Float);
+        let mut tinted = plain.clone();
+        let attachment = tinted.color_attachments[0].as_mut().expect("color zero");
+        attachment.blending_enabled = true;
+        attachment.source_rgb_blend_factor = BlendFactor::BlendColor;
+        each_device("depth_bias_commands", |name, _, device| {
+            let plain = state(name, &device, &plain);
+            let tinted = state(name, &device, &tinted);
+            let mut buffers = Buffers::new(&device);
+            let (positions, colors) = vertices(&device, &mut buffers);
+            let color = target(
+                &device,
+                PixelFormat::RGBA8Unorm,
+                TextureUsage::RENDER_TARGET,
+            );
+            let depth = target(
+                &device,
+                PixelFormat::Depth32Float,
+                TextureUsage::RENDER_TARGET,
+            );
+            let mut tests = DepthStencilDescriptor::default();
+            tests.depth_compare_function = CompareFunction::Less;
+            let tests = device.new_depth_stencil_state(&tests);
+            let queue = device.new_command_queue(2).expect("a queue");
+            let cb = queue.command_buffer().expect("a command buffer");
+            let mut pass = pass(&color, None);
+            pass.depth_attachment.texture = Some(depth);
+            pass.depth_attachment.clear_depth = 0.28125;
+            let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
+            for y in [0, SIDE / 2] {
+                let mut encoder = cb.render_command_encoder(&pass).expect("a render encoder");
+                draw(encoder.set_depth_stencil_state(Some(&tests)));
+                draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
+                draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
+                encoder.set_blend_color(0.0, 1.0, 0.0, 1.0);
+                draw(encoder.set_viewport(Viewport {
+                    origin_x: 0.0,
+                    origin_y: 0.0,
+                    width: f64::from(SIDE),
+                    height: f64::from(SIDE),
+                    znear: 0.25,
+                    zfar: 1.0,
+                }));
+                for x in 0..SIDE {
+                    let pipeline = if x % 2 == 0 { &tinted } else { &plain };
+                    draw(encoder.set_render_pipeline_state(pipeline));
+                    match x {
+                        1 | 3 => encoder.set_depth_bias(8_388_608.0, 0.0, 0.0625),
+                        2 | 7 => encoder.set_depth_bias(8_388_608.0, 0.0, 0.015625),
+                        5 => encoder.set_depth_bias(0.0, 0.0, 0.0),
+                        6 => encoder.set_depth_bias(0.0, 0.0, 0.0625),
+                        _ => {}
+                    }
+                    encoder.set_scissor_rect(ScissorRect {
+                        x: u64::from(x),
+                        y: u64::from(y),
+                        width: 1,
+                        height: u64::from(SIDE / 2),
+                    });
+                    if x == 3 {
+                        // Vertices 5 and 6 lie on the left edge, outside this column.
+                        draw(encoder.draw_primitives(PrimitiveType::Line, 5, 2, 1, 0));
+                    } else {
+                        draw(encoder.draw_primitives(PrimitiveType::Triangle, 6, 3, 1, 0));
+                    }
+                    let factors = [0, 1, 2, 2, 3, 3, 3, 4][x as usize];
+                    let enables = [1, 2, 2, 3, 4, 5, 5, 6][x as usize];
+                    assert_eq!(encoder.bias_commands, [factors, enables], "{name}: ({x}, {y})");
+                }
+                encoder.end_encoding();
+                pass.color_attachments[0].load_action = crate::LoadAction::Load;
+            }
+            run(name, &cb);
+            let want = texels(|x, _| match x {
+                0 | 2 | 6 => GREEN,
+                5 | 7 => WHITE,
+                _ => BLACK,
+            });
+            assert_eq!(read(&color, 4), want, "{name}: RGBA bytes");
+        });
+    }
+
     /// White triangles expose the selected constant RGB exactly. Opaque triangles between
     /// them exercise setters while constants are static and the return to dynamic state.
     #[test]
