@@ -231,6 +231,16 @@ impl Owed {
     }
 }
 
+/// Which kind of command left a deferred closing barrier on [`Building::closing`], deciding how
+/// [`Building::settle`] records it and which metric bucket counts it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClosingKind {
+    /// A blit command's closing barrier (`crate::blit::close`, `Metric::BlitBarriers`).
+    Blit,
+    /// A render pass's move-home barrier (`Reach::Commands`, `Metric::PassHomeBarriers`).
+    Pass,
+}
+
 /// What a command buffer records until its commit; an open encoder holds it.
 pub(crate) struct Building {
     pub(crate) device: Device,
@@ -259,6 +269,21 @@ pub(crate) struct Building {
     /// between dispatches leaves them out unless the dispatch after it is indirect, so an
     /// indirect dispatch after such a write needs one that reaches them.
     args_unordered: bool,
+    /// The command buffer whose last blit or render pass left its end barrier unrecorded
+    /// ([`close_later`](Self::close_later), [`close_pass_later`](Self::close_pass_later)): joined
+    /// with the first barrier of a blit or a render pass that follows it ([`lead`](Self::lead)),
+    /// else recorded alone before any other command of that command buffer and at its segment's
+    /// end.
+    closing: Option<(vk::CommandBuffer, ClosingKind)>,
+    /// The moves home that end barrier holds beside its global memory barrier, none for a blit of
+    /// buffers alone; the list keeps its room from command to command.
+    closing_back: Vec<vk::ImageMemoryBarrier2<'static>>,
+    /// Scratch image barriers reused across [`lead`](Self::lead) calls when joining `closing_back`
+    /// with the following blit or render pass's leading image barriers.
+    lead_images: Vec<vk::ImageMemoryBarrier2<'static>>,
+    /// Scratch image barriers reused across render pass start and end barriers so passes do not
+    /// allocate a new barrier `Vec` on every pass.
+    pass_barriers: Vec<vk::ImageMemoryBarrier2<'static>>,
     /// The compute pipeline bound in the current segment's command buffer; set 1 is bound at the
     /// compute bind point with the first ([`bind_compute`](Self::bind_compute)).
     bound: Option<vk::Pipeline>,
@@ -271,6 +296,29 @@ pub(crate) struct Building {
     pushed: Pushed,
     /// The current segment wrote memory the host may read: its end barrier reaches the host.
     host_written: bool,
+    /// Bit patterns of the six fields of the last recorded count-one Vulkan viewport.
+    pub(crate) single_viewport: Option<[u32; 6]>,
+    /// The last recorded count-one scissor, including its viewport intersection.
+    pub(crate) single_scissor: Option<vk::Rect2D>,
+    /// Last dynamic triangle-facing commands recorded in this segment.
+    pub(crate) cull_mode: Option<vk::CullModeFlags>,
+    pub(crate) front_face: Option<vk::FrontFace>,
+    /// Last recorded depth bias enable and factor bits (constant, clamp, slope).
+    pub(crate) bias_enabled: Option<bool>,
+    pub(crate) bias_factors: Option<[u32; 3]>,
+    /// Bit patterns of the dynamic blend constants last established in this segment.
+    pub(crate) blend_constants: Option<[u32; 4]>,
+    /// Dynamic depth test enable, write enable and compare operation in this segment.
+    pub(crate) depth: Option<(bool, bool, vk::CompareOp)>,
+    /// Dynamic stencil test enable in this segment.
+    pub(crate) stencil_enabled: Option<bool>,
+    /// Effective stencil face state and reference values last recorded in this segment.
+    pub(crate) stencil_faces: Option<[crate::depth_stencil::Face; 2]>,
+    pub(crate) stencil_references: Option<[u32; 2]>,
+    /// Primitive topology and restart enable last recorded in this segment.
+    pub(crate) assembly: Option<(vk::PrimitiveTopology, bool)>,
+    /// Index buffer, resolved byte offset and type last bound in this segment's command buffer.
+    pub(crate) index_binding: Option<(vk::Buffer, u64, vk::IndexType)>,
     /// The vertex buffers bound in the current segment's command buffer: binding, buffer and
     /// offset. Vulkan keeps a binding across renderings and pipeline binds of one command buffer.
     vertex: Vec<(u32, vk::Buffer, u64)>,
@@ -294,7 +342,6 @@ pub(crate) struct Building {
 #[derive(Default)]
 pub(crate) struct Pushed {
     bytes: Vec<u8>,
-    last_len: usize,
 }
 
 impl Pushed {
@@ -308,10 +355,10 @@ impl Pushed {
         true
     }
 
-    /// The smallest word-aligned interval to push for a draw of the same length as the last
-    /// push. A change of length records the full prefix.
+    /// The changed words of a previously initialized prefix, or the full prefix when growing
+    /// past the initialized bytes. Shorter pushes preserve the initialized tail.
     pub(crate) fn draw_range(&mut self, push: &[u8]) -> Option<Range<usize>> {
-        if self.last_len != push.len() {
+        if self.bytes.len() < push.len() {
             self.write_prefix(push);
             return Some(0..push.len());
         }
@@ -331,7 +378,6 @@ impl Pushed {
             self.bytes.resize(push.len(), 0);
         }
         self.bytes[..push.len()].copy_from_slice(push);
-        self.last_len = push.len();
     }
 }
 
@@ -519,11 +565,28 @@ impl CommandBuffer {
                         owed: None,
                         owed_all: false,
                         args_unordered: false,
+                        closing: None,
+                        closing_back: Vec::new(),
+                        lead_images: Vec::new(),
+                        pass_barriers: Vec::new(),
                         bound: None,
                         views: crate::bound::Held::default(),
                         drawn: None,
                         pushed: Pushed::default(),
                         host_written: false,
+                        single_viewport: None,
+                        single_scissor: None,
+                        cull_mode: None,
+                        front_face: None,
+                        assembly: None,
+                        bias_enabled: None,
+                        bias_factors: None,
+                        blend_constants: None,
+                        depth: None,
+                        stencil_enabled: None,
+                        stencil_faces: None,
+                        stencil_references: None,
+                        index_binding: None,
                         vertex: Vec::new(),
                         tally: Tally::default(),
                         presents: Vec::new(),
@@ -1156,6 +1219,19 @@ impl Building {
         self.views.unbound();
         self.drawn = None;
         self.pushed = Pushed::default();
+        self.single_viewport = None;
+        self.single_scissor = None;
+        self.cull_mode = None;
+        self.front_face = None;
+        self.assembly = None;
+        self.bias_enabled = None;
+        self.bias_factors = None;
+        self.blend_constants = None;
+        self.depth = None;
+        self.stencil_enabled = None;
+        self.stencil_faces = None;
+        self.stencil_references = None;
+        self.index_binding = None;
         self.vertex.clear();
         Ok(command)
     }
@@ -1170,6 +1246,8 @@ impl Building {
         let core = Arc::clone(self.device.core());
         match self.last().command {
             Some(command) => {
+                // The end barrier the last blit left, before the copies back and the end barrier.
+                self.settle();
                 // The images commands wrote go back to their buffers first (`crate::over`).
                 let back = self.last().overs.end();
                 if !back.is_empty() {
@@ -1243,9 +1321,11 @@ impl Building {
     /// the caller records next (`reach`): a dispatch's, counted as its barrier
     /// ([`Metrics::dispatch_hazard_barriers`](crate::Metrics::dispatch_hazard_barriers)) in its
     /// cause's bucket ([`Owed::metric`]), after which the hazard sets start again. Commands after a
-    /// signal go in a new segment.
+    /// signal go in a new segment. The end barrier the last blit left goes before either
+    /// ([`close_later`](Self::close_later)).
     pub(crate) fn command(&mut self, reach: Reach) -> Result<vk::CommandBuffer, Error> {
         let command = self.current()?;
+        self.settle();
         if let Some(owed) = self.owed {
             self.barrier(command, reach, owed.metric());
             self.hazards().clear();
@@ -1255,9 +1335,12 @@ impl Building {
 
     /// The current segment's command buffer, with what is owed left for the caller to pay
     /// ([`owed`](Self::owed)): a dispatch's, which counts its barrier by all of its causes.
-    /// Commands after a signal go in a new segment.
+    /// Commands after a signal go in a new segment, and the end barrier the last blit left is
+    /// recorded first.
     pub(crate) fn current_command(&mut self) -> Result<vk::CommandBuffer, Error> {
-        self.current()
+        let command = self.current()?;
+        self.settle();
+        Ok(command)
     }
 
     /// The barrier owed before the next command, by the first of its causes; `None` where none
@@ -1268,14 +1351,189 @@ impl Building {
 
     /// The current segment's command buffer, for commands that record a barrier of their own
     /// first that orders every earlier command before every later one and makes their writes
-    /// visible to them (a blit's): it pays what is owed, and the hazard sets start again.
+    /// visible to them: it pays what is owed, and the hazard sets start again. The end barrier the
+    /// last blit left is recorded first.
     pub(crate) fn ordered_command(&mut self) -> Result<vk::CommandBuffer, Error> {
+        let command = self.leading_command()?;
+        self.settle();
+        Ok(command)
+    }
+
+    /// [`ordered_command`](Self::ordered_command)'s command buffer for a command whose first
+    /// barrier is [`lead`](Self::lead)'s (a blit's or a render pass's), the end barrier the last
+    /// blit left kept for it to join.
+    pub(crate) fn leading_command(&mut self) -> Result<vk::CommandBuffer, Error> {
         let command = self.current()?;
         self.owed = None;
         self.owed_all = false;
         self.args_unordered = false;
         self.hazards().clear();
         Ok(command)
+    }
+
+    /// Takes the reusable pass image-barrier buffer, cleared, for a render pass's start or end
+    /// barriers ([`put_pass_barriers`](Self::put_pass_barriers)).
+    pub(crate) fn take_pass_barriers(&mut self) -> Vec<vk::ImageMemoryBarrier2<'static>> {
+        let mut barriers = std::mem::take(&mut self.pass_barriers);
+        barriers.clear();
+        barriers
+    }
+
+    /// Returns the pass image-barrier buffer taken with
+    /// [`take_pass_barriers`](Self::take_pass_barriers), keeping its allocation for the next pass.
+    pub(crate) fn put_pass_barriers(&mut self, mut barriers: Vec<vk::ImageMemoryBarrier2<'static>>) {
+        barriers.clear();
+        self.pass_barriers = barriers;
+    }
+
+    /// Takes the recycled render-encoder scratch state kept on the command buffer's recycled
+    /// `Objects`, allocating it once on the first render pass of a queue's command buffer slot.
+    pub(crate) fn take_render_scratch(&mut self) -> Box<crate::render_encoder::RenderScratch> {
+        self.gpu
+            .kept
+            .render_scratch
+            .take()
+            .unwrap_or_else(|| Box::new(crate::render_encoder::RenderScratch::new()))
+    }
+
+    /// Clears and returns the render-encoder scratch state to the command buffer's recycled
+    /// `Objects` so the next render pass (and the next command buffer on the queue) reuses it
+    /// with zero heap allocations.
+    pub(crate) fn put_render_scratch(
+        &mut self,
+        mut scratch: Box<crate::render_encoder::RenderScratch>,
+    ) {
+        scratch.clear();
+        self.gpu.kept.render_scratch = Some(scratch);
+    }
+
+    /// Records the first barrier of a blit or a render pass into `command`, from
+    /// [`leading_command`](Self::leading_command), with nothing recorded since: one global memory
+    /// barrier after every earlier command, which makes their writes visible to every later one
+    /// ([`Reach::Commands`]), beside `away`, the moves of the images the command uses from their
+    /// layouts between commands, counted in `cause`. Where the last blit or render pass left its
+    /// end barrier ([`close_later`](Self::close_later), [`close_pass_later`](Self::close_pass_later)),
+    /// the two are one call: this global memory barrier reaches every command the end barrier's
+    /// does, and its moves home join `away` ([`joined`]). Where they do not join, the end barrier
+    /// is recorded alone first. Where `bare` is false and no command left one, an empty `away`
+    /// records nothing.
+    ///
+    /// The caller records `command` outside any render pass, and each subresource `away` moves is
+    /// in the layout its move starts from once any end barrier left has run.
+    pub(crate) fn lead(
+        &mut self,
+        command: vk::CommandBuffer,
+        away: &[vk::ImageMemoryBarrier2<'static>],
+        bare: bool,
+        cause: Metric,
+    ) {
+        let mut joined_closing = false;
+        let mut use_lead_images = false;
+        let mut use_closing_back = false;
+        if let Some((closing, kind)) = self.closing.take() {
+            if closing == command {
+                if self.closing_back.is_empty() {
+                    joined_closing = true;
+                } else if away.is_empty() {
+                    joined_closing = true;
+                    use_closing_back = true;
+                } else if joined(&self.closing_back, away, &mut self.lead_images) {
+                    joined_closing = true;
+                    use_lead_images = true;
+                }
+            }
+            if !joined_closing {
+                self.closing = Some((closing, kind));
+                self.settle();
+            }
+            // It ends a blit of an image too, one global memory barrier in it.
+            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+            if joined_closing && kind == ClosingKind::Blit && !self.closing_back.is_empty() {
+                self.device.core().counters.closed(1);
+            }
+        }
+        if !joined_closing && !bare && away.is_empty() {
+            return;
+        }
+        let images = if use_lead_images {
+            self.lead_images.as_slice()
+        } else if use_closing_back {
+            self.closing_back.as_slice()
+        } else {
+            away
+        };
+        let earlier = [record::memory_barrier(Reach::Commands)];
+        let dependency = vk::DependencyInfo::default()
+            .memory_barriers(&earlier)
+            .image_memory_barriers(images);
+        // SAFETY: the caller's contract; a joined move starts where the prior blit or render pass
+        // left it.
+        unsafe { (self.device.core().device).cmd_pipeline_barrier2(command, &dependency) };
+        self.tally.count(cause);
+    }
+
+    /// Leaves the end barrier of a blit just recorded into `command`, from
+    /// [`leading_command`](Self::leading_command), to the next command: one global memory barrier
+    /// that makes the blit's writes visible to every later command, beside `back`, the moves of
+    /// its images home. Joined with the first barrier of a blit or a render pass that follows at
+    /// once ([`lead`](Self::lead)); otherwise recorded alone, counted as a blit barrier, before
+    /// any other command of the command buffer or at its segment's end, so nothing runs between
+    /// the blit and it.
+    pub(crate) fn close_later(
+        &mut self,
+        command: vk::CommandBuffer,
+        back: &[vk::ImageMemoryBarrier2<'static>],
+    ) {
+        self.settle();
+        self.closing = Some((command, ClosingKind::Blit));
+        self.closing_back.clear();
+        self.closing_back.extend_from_slice(back);
+    }
+
+    /// Leaves the home barrier of a render pass just ended in `command` to the next command: one
+    /// global memory barrier that makes the pass's writes visible to every later command, beside
+    /// `back`, the moves of its attachments home. Joined with the first barrier of a render pass
+    /// or a blit that follows at once ([`lead`](Self::lead)); otherwise recorded alone, counted as
+    /// a pass home barrier, before any other command of the command buffer or at its segment's
+    /// end, so nothing runs between the pass and it.
+    pub(crate) fn close_pass_later(
+        &mut self,
+        command: vk::CommandBuffer,
+        back: Vec<vk::ImageMemoryBarrier2<'static>>,
+    ) {
+        self.settle();
+        self.closing = Some((command, ClosingKind::Pass));
+        let previous = std::mem::replace(&mut self.closing_back, back);
+        self.put_pass_barriers(previous);
+    }
+
+    /// Records the end barrier the last blit or render pass left
+    /// ([`close_later`](Self::close_later), [`close_pass_later`](Self::close_pass_later)) alone,
+    /// where one is left, counted in its own barrier bucket.
+    fn settle(&mut self) {
+        let Some((command, kind)) = self.closing.take() else {
+            return;
+        };
+        match kind {
+            ClosingKind::Blit => {
+                // SAFETY: the blit recorded into `command` outside any render pass, and nothing
+                // was recorded since: each subresource of `closing_back` is in the layout its copy
+                // left it in.
+                unsafe { crate::blit::close(self.device.core(), command, &self.closing_back) };
+                self.tally.count(Metric::BlitBarriers);
+            }
+            ClosingKind::Pass => {
+                let later = [record::memory_barrier(Reach::Commands)];
+                let dependency = vk::DependencyInfo::default()
+                    .memory_barriers(&later)
+                    .image_memory_barriers(&self.closing_back);
+                // SAFETY: the render pass ended in `command` outside any rendering, and nothing
+                // was recorded since: each subresource of `closing_back` is in the layout the pass
+                // rendered it in.
+                unsafe { (self.device.core().device).cmd_pipeline_barrier2(command, &dependency) };
+                self.tally.count(Metric::PassHomeBarriers);
+            }
+        }
     }
 
     /// Makes the current segment the next command's, a new one where the last signals, and
@@ -1776,14 +2034,36 @@ impl Building {
         reached: impl IntoIterator<Item = (Reached<'a>, Access)>,
         unbound: bool,
     ) -> Result<(), Error> {
+        self.overs_before_overwrite(reached, unbound, None).map(|_| ())
+    }
+
+    /// Records the usual dependencies. After a pending signal splits the segment, remembers
+    /// whether its first use of the destination will replace all the imported texels. The caller
+    /// cancels the leading upload only after recording that overwrite.
+    pub(crate) fn overs_before_overwrite<'a>(
+        &mut self,
+        reached: impl IntoIterator<Item = (Reached<'a>, Access)>,
+        unbound: bool,
+        discarded_id: Option<u32>,
+    ) -> Result<Option<u32>, Error> {
         if !self.copies_over() {
-            return Ok(());
+            return Ok(None);
         }
         if !self.last().signals.is_empty() {
             self.split()?;
         }
+        let first_discard = discarded_id.filter(|id| !self.last().overs.has_used(*id));
         let copies = self.overs_owed(reached, unbound);
-        self.record_overs(copies)
+        self.record_overs(copies)?;
+        Ok(first_discard)
+    }
+
+    /// Cancels the leading upload for `texture` in the current segment after a proven full-extent
+    /// overwrite has been recorded, counting the elided upload in [`crate::Metrics::over_copy_in_elided`].
+    pub(crate) fn cancel_first_discard_lean(&mut self, texture: u32) {
+        if self.last().overs.cancel_first_discard_lean(texture) {
+            self.device.core().counters.over_copy_in_elided();
+        }
     }
 
     /// The copies a command that reaches `reached`, `unbound` where it reaches memory through an
@@ -1988,13 +2268,9 @@ impl CbInner {
         lock(&self.state).ended = Some(error);
     }
 
-    /// Its start and end timestamps, once its submission signalled having recorded both: none
-    /// where it took no pair, or where its pair reads as not available ([`Pair::times`]).
-    pub(crate) fn stamps(&self, core: &Core) -> Option<(u64, u64)> {
-        let pair = lock(&self.state).stamps?;
-        // SAFETY: the pair's pool is the device's, and only this command buffer's retirement
-        // resets its two queries, after this read.
-        unsafe { pair.times(&core.device, &core.counters) }
+    /// Its timestamp pair, where it took one, for completion-thread readback.
+    pub(crate) fn stamp_pair(&self) -> Option<times::Pair> {
+        lock(&self.state).stamps
     }
 }
 
@@ -2203,3 +2479,175 @@ impl Drop for CbInner {
         }
     }
 }
+
+/// Whether two subresource ranges name the exact same aspects, levels and layers.
+fn range_eq(a: vk::ImageSubresourceRange, b: vk::ImageSubresourceRange) -> bool {
+    a.aspect_mask == b.aspect_mask
+        && a.base_mip_level == b.base_mip_level
+        && a.level_count == b.level_count
+        && a.base_array_layer == b.base_array_layer
+        && a.layer_count == b.layer_count
+}
+
+/// Whether two `[start, start + count)` spans overlap, honoring Vulkan's `remaining` sentinel
+/// (`VK_REMAINING_MIP_LEVELS` / `VK_REMAINING_ARRAY_LAYERS`).
+fn spans_overlap(
+    a_start: u32,
+    a_count: u32,
+    b_start: u32,
+    b_count: u32,
+    remaining: u32,
+) -> bool {
+    if a_count == 0 || b_count == 0 {
+        return false;
+    }
+    let a_end = if a_count == remaining {
+        u64::MAX
+    } else {
+        u64::from(a_start) + u64::from(a_count)
+    };
+    let b_end = if b_count == remaining {
+        u64::MAX
+    } else {
+        u64::from(b_start) + u64::from(b_count)
+    };
+    u64::from(a_start) < b_end && u64::from(b_start) < a_end
+}
+
+/// Whether two image subresource ranges share at least one aspect, mip level and array layer.
+fn ranges_overlap(a: vk::ImageSubresourceRange, b: vk::ImageSubresourceRange) -> bool {
+    a.aspect_mask.intersects(b.aspect_mask)
+        && spans_overlap(
+            a.base_mip_level,
+            a.level_count,
+            b.base_mip_level,
+            b.level_count,
+            vk::REMAINING_MIP_LEVELS,
+        )
+        && spans_overlap(
+            a.base_array_layer,
+            a.layer_count,
+            b.base_array_layer,
+            b.layer_count,
+            vk::REMAINING_ARRAY_LAYERS,
+        )
+}
+
+/// Joins `back` (a blit's deferred closing moves home) with `away` (the next blit or render pass's
+/// leading moves) into `out`, returning `true` when one `vkCmdPipelineBarrier2` can carry both
+/// beside a single `Reach::Commands` global memory barrier.
+///
+/// For any subresource present in both `back` and `away` with identical ranges and compatible
+/// layouts (`away.old_layout == back.new_layout` or `away.old_layout == UNDEFINED`):
+/// - When `away.old_layout == UNDEFINED`, emits one discard transition `UNDEFINED -> away.new_layout`.
+/// - When `back.old_layout == away.new_layout`, elides the no-op layout transition because the
+///   enclosing `Reach::Commands` global memory barrier already orders the accesses.
+/// - Otherwise emits one direct transition `back.old_layout -> away.new_layout`.
+///
+/// Returns `false` (leaving `out` empty) if any pair partially overlaps, conflicts in layout, has
+/// a queue family ownership transfer, or carries a `p_next` chain, so the caller settles `back`
+/// alone first.
+fn joined(
+    back: &[vk::ImageMemoryBarrier2<'static>],
+    away: &[vk::ImageMemoryBarrier2<'static>],
+    out: &mut Vec<vk::ImageMemoryBarrier2<'static>>,
+) -> bool {
+    out.clear();
+    let plain = |b: &vk::ImageMemoryBarrier2<'_>| {
+        b.p_next.is_null() && b.src_queue_family_index == b.dst_queue_family_index
+    };
+    if !back.iter().all(plain) || !away.iter().all(plain) {
+        return false;
+    }
+    if back.is_empty() {
+        out.extend_from_slice(away);
+        return true;
+    }
+    if away.is_empty() {
+        out.extend_from_slice(back);
+        return true;
+    }
+    let mut matched_mask = 0u64;
+    let mut matched_vec = if back.len() > 64 {
+        vec![false; back.len()]
+    } else {
+        Vec::new()
+    };
+    let is_matched = |idx: usize, mask: u64, vec: &[bool]| -> bool {
+        if vec.is_empty() {
+            (mask & (1u64 << idx)) != 0
+        } else {
+            vec[idx]
+        }
+    };
+    let set_matched = |idx: usize, mask: &mut u64, vec: &mut [bool]| {
+        if vec.is_empty() {
+            *mask |= 1u64 << idx;
+        } else {
+            vec[idx] = true;
+        }
+    };
+
+    out.reserve(back.len() + away.len());
+    for a in away {
+        let mut found: Option<usize> = None;
+        for (i, b) in back.iter().enumerate() {
+            if b.image == a.image && ranges_overlap(b.subresource_range, a.subresource_range) {
+                if found.is_some() || is_matched(i, matched_mask, &matched_vec) {
+                    out.clear();
+                    return false;
+                }
+                if !range_eq(b.subresource_range, a.subresource_range) {
+                    out.clear();
+                    return false;
+                }
+                if a.old_layout != b.new_layout && a.old_layout != vk::ImageLayout::UNDEFINED {
+                    out.clear();
+                    return false;
+                }
+                found = Some(i);
+            }
+        }
+        match found {
+            None => out.push(*a),
+            Some(i) => {
+                set_matched(i, &mut matched_mask, &mut matched_vec);
+                let b = &back[i];
+                let old_layout = if a.old_layout == vk::ImageLayout::UNDEFINED {
+                    vk::ImageLayout::UNDEFINED
+                } else {
+                    b.old_layout
+                };
+                if old_layout != a.new_layout {
+                    out.push(
+                        vk::ImageMemoryBarrier2::default()
+                            .src_stage_mask(b.src_stage_mask | a.src_stage_mask)
+                            .src_access_mask(b.src_access_mask | a.src_access_mask)
+                            .dst_stage_mask(a.dst_stage_mask)
+                            .dst_access_mask(a.dst_access_mask)
+                            .old_layout(old_layout)
+                            .new_layout(a.new_layout)
+                            .src_queue_family_index(a.src_queue_family_index)
+                            .dst_queue_family_index(a.dst_queue_family_index)
+                            .image(a.image)
+                            .subresource_range(a.subresource_range),
+                    );
+                }
+            }
+        }
+    }
+    for (i, b) in back.iter().enumerate() {
+        if !is_matched(i, matched_mask, &matched_vec) {
+            out.push(*b);
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+#[path = "tests/blit_barriers.rs"]
+mod blit_barrier_tests;
+
+#[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+#[path = "tests/retained_import.rs"]
+mod retained_import;

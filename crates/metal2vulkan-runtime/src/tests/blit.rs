@@ -3172,10 +3172,11 @@ pub(crate) mod on_device {
 
     /// A synchronize brings the host's bytes of a Managed buffer up to date with a fill before it
     /// in the command buffer, to plain Metal's bytes. Where the buffer has a device copy the fill
-    /// alone leaves the host's bytes as they were, and the synchronize is one copy between two
-    /// barriers; where it has none the host reads the fill's bytes at once and the synchronize
-    /// records nothing. Either way it is counted, is no submission of its own, and the segment's
-    /// end reaches the host. A synchronize of a texture without named bytes records nothing.
+    /// alone leaves the host's bytes as they were, and the synchronize joins its leading barrier
+    /// with the fill's closing barrier (four barriers total with the segment's end); where it has
+    /// none the host reads the fill's bytes at once and the synchronize records nothing. Either
+    /// way it is counted, is no submission of its own, and the segment's end reaches the host. A
+    /// synchronize of a texture without named bytes records nothing.
     #[test]
     fn every_device_synchronizes_a_managed_buffer() {
         each_device_in_both_forms("blit_synchronize", |name, _, device| {
@@ -3246,7 +3247,7 @@ pub(crate) mod on_device {
                     after.synchronizations - metrics.synchronizations,
                     counters.host_reaches() - reaches,
                 ),
-                (1, if copied { 5 } else { 3 }, 0, 1, 1),
+                (1, if copied { 4 } else { 3 }, 0, 1, 1),
                 "{name}: submissions, barriers, bytes copied, synchronizations, host reaches \
                  (device copy: {copied})"
             );
@@ -3454,4 +3455,402 @@ pub(crate) mod on_device {
             assert_eq!(between, vec![0; 2048], "{name}: the bytes between the rows");
         });
     }
+
+    /// Back-to-back blits in one segment coalesce each blit's closing barrier with the next
+    /// blit's leading barrier: repeated partial uploads into one texture (eliding redundant
+    /// `TRANSFER_DST -> home -> TRANSFER_DST` transitions), an upload chained into a texture copy
+    /// (collapsing `TRANSFER_DST -> home -> TRANSFER_SRC` directly to `TRANSFER_DST ->
+    /// TRANSFER_SRC`), and a chain of buffer-only blits all produce exact bytes with one barrier
+    /// per adjacent pair saved.
+    #[test]
+    fn every_device_coalesces_back_to_back_blit_barriers() {
+        each_device("blit_barrier_coalesce", |name, _, device| {
+            let first = IndexClass::Texture.range().start;
+            (device.grant_indices(IndexClass::Texture, first, 2)).expect("a grant");
+            let mut d =
+                TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, 16, 16);
+            d.usage = TextureUsage::SHADER_READ;
+            d.storage_mode = StorageMode::Shared;
+            let atlas = (device.new_texture(&d, Some(first)))
+                .unwrap_or_else(|error| panic!("{name}: atlas: {error}"));
+            let copy_dst = (device.new_texture(&d, Some(first + 1)))
+                .unwrap_or_else(|error| panic!("{name}: copy_dst: {error}"));
+            let block = (device.take_block(MemoryClass::Shared, 4096)).expect("a Shared block");
+            let src = (device.new_buffer(block.id, 0, 1024, Some(0))).expect("src");
+            let b0 = (device.new_buffer(block.id, 1024, 256, Some(0))).expect("b0");
+            let b1 = (device.new_buffer(block.id, 1280, 256, Some(0))).expect("b1");
+            let b2 = (device.new_buffer(block.id, 1536, 256, Some(0))).expect("b2");
+            let queue = device.new_command_queue(4).expect("a queue");
+            // Flush initial moves home so measured command buffers record no upload barriers.
+            let warmup = queue.command_buffer().expect("a command buffer");
+            warmup
+                .record_for_test(&[], |_, _| {})
+                .expect("a command buffer's commands");
+            run(name, &warmup);
+
+            let atlas_level = Level {
+                texture: &atlas,
+                slice: 0,
+                level: 0,
+                unit: 4,
+                block: 1,
+            };
+            let dst_level = Level {
+                texture: &copy_dst,
+                slice: 0,
+                level: 0,
+                unit: 4,
+                block: 1,
+            };
+            let counters = device.counters();
+
+            // 1. Four partial quadrant uploads into the same texture: 4 blits -> 5 blit barriers
+            //    (1 start + 3 joined middle + 1 settled closing) and 6 total barriers.
+            let quad_bytes: [Vec<u8>; 4] = [
+                pattern(8 * 8 * 4, 11),
+                pattern(8 * 8 * 4, 37),
+                pattern(8 * 8 * 4, 73),
+                pattern(8 * 8 * 4, 109),
+            ];
+            let mut packed = Vec::with_capacity(1024);
+            for quad in &quad_bytes {
+                packed.extend_from_slice(quad);
+            }
+            write(&src, &packed);
+            let origins = [[0, 0, 0], [8, 0, 0], [0, 8, 0], [8, 8, 0]];
+            settled(&device);
+            let before = counters.metrics();
+            let closings = counters.closings();
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut encoder = command_buffer.blit_command_encoder().expect("an encoder");
+            for (i, origin) in origins.into_iter().enumerate() {
+                let layout = BufferLayout {
+                    offset: (i * 256) as u64,
+                    bytes_per_row: 8 * 4,
+                    bytes_per_image: 0,
+                };
+                let to = TexturePlace {
+                    slice: 0,
+                    level: 0,
+                    origin,
+                };
+                encoder
+                    .copy_from_buffer(&src, layout, [8, 8, 1], &atlas, to)
+                    .unwrap_or_else(|error| panic!("{name}: quad {i}: {error}"));
+            }
+            encoder.end_encoding();
+            run(name, &command_buffer);
+            let after = counters.metrics();
+            let closed = counters.closings();
+            assert_eq!(
+                (
+                    after.blit_barriers - before.blit_barriers,
+                    after.segment_end_barriers - before.segment_end_barriers,
+                    after.barriers - before.barriers,
+                    closed.0 - closings.0,
+                    closed.1 - closings.1,
+                ),
+                (5, 1, 6, 4, 4),
+                "{name}: four quadrant uploads coalesce 8 -> 5 blit barriers"
+            );
+            let mut want = vec![0u8; 16 * 16 * 4];
+            for (i, origin) in origins.into_iter().enumerate() {
+                for y in 0..8usize {
+                    let src_at = y * 8 * 4;
+                    let dst_at = ((origin[1] as usize + y) * 16 + origin[0] as usize) * 4;
+                    want[dst_at..dst_at + 8 * 4]
+                        .copy_from_slice(&quad_bytes[i][src_at..src_at + 8 * 4]);
+                }
+            }
+            assert_eq!(atlas_level.read(), want, "{name}: four uploaded quadrants");
+
+            // 2. Full upload into `atlas` chained into `copy_from_texture(atlas -> copy_dst)`:
+            //    collapses `atlas: TRANSFER_DST -> home -> TRANSFER_SRC` into one barrier.
+            let full = pattern(16 * 16 * 4, 151);
+            write(&src, &full);
+            settled(&device);
+            let before = counters.metrics();
+            let closings = counters.closings();
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut encoder = command_buffer.blit_command_encoder().expect("an encoder");
+            let full_layout = BufferLayout {
+                offset: 0,
+                bytes_per_row: 16 * 4,
+                bytes_per_image: 0,
+            };
+            let at = TexturePlace::default();
+            encoder
+                .copy_from_buffer(&src, full_layout, [16, 16, 1], &atlas, at)
+                .unwrap_or_else(|error| panic!("{name}: upload: {error}"));
+            encoder
+                .copy_from_texture(&atlas, at, [16, 16, 1], &copy_dst, at)
+                .unwrap_or_else(|error| panic!("{name}: copy: {error}"));
+            encoder.end_encoding();
+            run(name, &command_buffer);
+            let after = counters.metrics();
+            let closed = counters.closings();
+            assert_eq!(
+                (
+                    after.blit_barriers - before.blit_barriers,
+                    after.segment_end_barriers - before.segment_end_barriers,
+                    after.barriers - before.barriers,
+                    closed.0 - closings.0,
+                    closed.1 - closings.1,
+                ),
+                (3, 1, 4, 2, 2),
+                "{name}: upload + copy_from_texture coalesce 4 -> 3 blit barriers"
+            );
+            assert_eq!(dst_level.read(), full, "{name}: chained texture copy");
+
+            // 3. Chained buffer-only blits (`fill_buffer` -> `copy` -> `copy`):
+            //    3 blits -> 4 blit barriers (down from 6) and 5 total barriers.
+            settled(&device);
+            let before = counters.metrics();
+            let closings = counters.closings();
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut encoder = command_buffer.blit_command_encoder().expect("an encoder");
+            encoder
+                .fill_buffer(&b0, 0..256, 0x3c)
+                .unwrap_or_else(|error| panic!("{name}: fill: {error}"));
+            encoder
+                .copy_from_buffer_to_buffer(&b0, 0, &b1, 0, 256)
+                .unwrap_or_else(|error| panic!("{name}: copy 1: {error}"));
+            encoder
+                .copy_from_buffer_to_buffer(&b1, 0, &b2, 0, 256)
+                .unwrap_or_else(|error| panic!("{name}: copy 2: {error}"));
+            encoder.end_encoding();
+            run(name, &command_buffer);
+            let after = counters.metrics();
+            let closed = counters.closings();
+            assert_eq!(
+                (
+                    after.blit_barriers - before.blit_barriers,
+                    after.segment_end_barriers - before.segment_end_barriers,
+                    after.barriers - before.barriers,
+                    closed.0 - closings.0,
+                    closed.1 - closings.1,
+                ),
+                (4, 1, 5, 0, 0),
+                "{name}: three buffer blits coalesce 6 -> 4 blit barriers"
+            );
+            assert_eq!(read(&b2), vec![0x3c; 256], "{name}: chained buffer blits");
+        });
+    }
+
+    /// A blit immediately followed by a render pass in the same segment coalesces the blit's
+    /// closing barrier into the render pass's start barrier—both when the pass renders into the
+    /// blitted texture itself (preserving its uploaded contents across a direct `TRANSFER_DST ->
+    /// ATTACHMENT_OPTIMAL` transition) and when it renders into a separate target—while an event
+    /// signal between them cleanly settles the blit's closing barrier before splitting segments.
+    #[test]
+    fn every_device_coalesces_blit_closing_barrier_into_following_render_pass() {
+        use crate::{ClearColor, LoadAction, RenderPassDescriptor, StoreAction};
+
+        each_device("blit_to_pass_barrier_coalesce", |name, _, device| {
+            let first = IndexClass::Texture.range().start;
+            (device.grant_indices(IndexClass::Texture, first, 2)).expect("a grant");
+            let mut atlas_d =
+                TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, 8, 8);
+            atlas_d.usage = TextureUsage::SHADER_READ;
+            atlas_d.storage_mode = StorageMode::Shared;
+            let atlas = (device.new_texture(&atlas_d, Some(first)))
+                .unwrap_or_else(|error| panic!("{name}: atlas: {error}"));
+            let mut target_d = atlas_d;
+            target_d.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
+            let target = (device.new_texture(&target_d, Some(first + 1)))
+                .unwrap_or_else(|error| panic!("{name}: target: {error}"));
+            let block = (device.take_block(MemoryClass::Shared, 1024)).expect("a Shared block");
+            let src = (device.new_buffer(block.id, 0, 256, Some(0))).expect("src");
+            let queue = device.new_command_queue(4).expect("a queue");
+            let event = device.new_event().expect("an event");
+            let warmup = queue.command_buffer().expect("a command buffer");
+            warmup
+                .record_for_test(&[], |_, _| {})
+                .expect("a command buffer's commands");
+            run(name, &warmup);
+
+            let atlas_level = Level {
+                texture: &atlas,
+                slice: 0,
+                level: 0,
+                unit: 4,
+                block: 1,
+            };
+            let target_level = Level {
+                texture: &target,
+                slice: 0,
+                level: 0,
+                unit: 4,
+                block: 1,
+            };
+            let packed = BufferLayout {
+                offset: 0,
+                bytes_per_row: 8 * 4,
+                bytes_per_image: 0,
+            };
+            let at = TexturePlace::default();
+            let size = [8, 8, 1];
+            let counters = device.counters();
+
+            // 1. Same-subresource join: blit uploads `target`, then render pass loads & stores
+            //    `target` (direct `TRANSFER_DST -> ATTACHMENT_OPTIMAL`, preserving uploaded bytes).
+            let uploaded = pattern(256, 23);
+            write(&src, &uploaded);
+            settled(&device);
+            let before = counters.metrics();
+            let closings = counters.closings();
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut blit = command_buffer.blit_command_encoder().expect("an encoder");
+            blit.copy_from_buffer(&src, packed, size, &target, at)
+                .unwrap_or_else(|error| panic!("{name}: upload target: {error}"));
+            blit.end_encoding();
+            let mut load_pass = RenderPassDescriptor::default();
+            load_pass.color_attachments[0].texture = Some(target.clone());
+            load_pass.color_attachments[0].load_action = LoadAction::Load;
+            load_pass.color_attachments[0].store_action = StoreAction::Store;
+            let render = command_buffer
+                .render_command_encoder(&load_pass)
+                .unwrap_or_else(|error| panic!("{name}: load pass: {error}"));
+            render.end_encoding();
+            run(name, &command_buffer);
+            let after = counters.metrics();
+            let closed = counters.closings();
+            assert_eq!(
+                (
+                    after.blit_barriers - before.blit_barriers,
+                    after.pass_start_barriers - before.pass_start_barriers,
+                    after.pass_home_barriers - before.pass_home_barriers,
+                    after.segment_end_barriers - before.segment_end_barriers,
+                    after.barriers - before.barriers,
+                    closed.0 - closings.0,
+                    closed.1 - closings.1,
+                ),
+                (1, 1, 1, 1, 4, 1, 1),
+                "{name}: blit into target + load pass coalesce 5 -> 4 barriers"
+            );
+            assert_eq!(
+                target_level.read(),
+                uploaded,
+                "{name}: load pass preserves blitted target texels"
+            );
+
+            // 2. Disjoint-image join: blit uploads `atlas`, then render pass clears `target`.
+            let atlas_bytes = pattern(256, 61);
+            write(&src, &atlas_bytes);
+            let mut clear_pass = RenderPassDescriptor::default();
+            clear_pass.color_attachments[0].texture = Some(target.clone());
+            clear_pass.color_attachments[0].load_action = LoadAction::Clear;
+            clear_pass.color_attachments[0].store_action = StoreAction::Store;
+            clear_pass.color_attachments[0].clear_color = ClearColor::new(0.0, 1.0, 0.0, 1.0);
+            settled(&device);
+            let before = counters.metrics();
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut blit = command_buffer.blit_command_encoder().expect("an encoder");
+            blit.copy_from_buffer(&src, packed, size, &atlas, at)
+                .unwrap_or_else(|error| panic!("{name}: upload atlas: {error}"));
+            blit.end_encoding();
+            let render = command_buffer
+                .render_command_encoder(&clear_pass)
+                .unwrap_or_else(|error| panic!("{name}: clear pass: {error}"));
+            render.end_encoding();
+            run(name, &command_buffer);
+            let after = counters.metrics();
+            assert_eq!(
+                (
+                    after.blit_barriers - before.blit_barriers,
+                    after.pass_start_barriers - before.pass_start_barriers,
+                    after.pass_home_barriers - before.pass_home_barriers,
+                    after.segment_end_barriers - before.segment_end_barriers,
+                    after.barriers - before.barriers,
+                ),
+                (1, 1, 1, 1, 4),
+                "{name}: blit into atlas + clear pass coalesce 5 -> 4 barriers"
+            );
+            assert_eq!(atlas_level.read(), atlas_bytes, "{name}: atlas uploaded");
+            let green: Vec<u8> = [0u8, 255, 0, 255].repeat(64);
+            assert_eq!(target_level.read(), green, "{name}: target cleared green");
+
+            // 3. Segment split barrier safety: an event signal between blit and pass settles the
+            //    blit's closing barrier into segment 1 before opening segment 2 for the pass.
+            let split_bytes = pattern(256, 97);
+            write(&src, &split_bytes);
+            clear_pass.color_attachments[0].clear_color = ClearColor::new(0.0, 0.0, 1.0, 1.0);
+            settled(&device);
+            let before = counters.metrics();
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut blit = command_buffer.blit_command_encoder().expect("an encoder");
+            blit.copy_from_buffer(&src, packed, size, &atlas, at)
+                .unwrap_or_else(|error| panic!("{name}: split upload: {error}"));
+            blit.end_encoding();
+            command_buffer
+                .encode_signal_event(&event, 1)
+                .expect("a signal");
+            let render = command_buffer
+                .render_command_encoder(&clear_pass)
+                .unwrap_or_else(|error| panic!("{name}: split pass: {error}"));
+            render.end_encoding();
+            run(name, &command_buffer);
+            let after = counters.metrics();
+            assert_eq!(
+                (
+                    after.blit_barriers - before.blit_barriers,
+                    after.pass_start_barriers - before.pass_start_barriers,
+                    after.pass_home_barriers - before.pass_home_barriers,
+                    after.segment_end_barriers - before.segment_end_barriers,
+                    after.barriers - before.barriers,
+                ),
+                (2, 1, 1, 2, 6),
+                "{name}: signal between blit and pass settles blit closing in segment 1"
+            );
+            assert_eq!(atlas_level.read(), split_bytes, "{name}: split atlas");
+            let blue: Vec<u8> = [0u8, 0, 255, 255].repeat(64);
+            assert_eq!(target_level.read(), blue, "{name}: split target blue");
+        });
+    }
+}
+
+#[test]
+fn only_a_complete_single_slab_covers_the_import_upload() {
+    use crate::blit::covers_upload;
+
+    let color = vk::ImageAspectFlags::COLOR;
+    let full = Placed {
+        level: 0,
+        layer: 0,
+        origin: [0; 3],
+        size: [64, 8, 1],
+    };
+    let upload = vk::BufferImageCopy::default()
+        .image_subresource(full.layers(color))
+        .image_extent(full.extent());
+    let slab = |thickness| {
+        Some(Slabs::Across {
+            axis: 0,
+            thickness,
+            reversed: false,
+        })
+    };
+    assert!(covers_upload(full, color, slab(64), &upload));
+    for partial in [
+        Placed { level: 1, ..full },
+        Placed { layer: 1, ..full },
+        Placed {
+            origin: [1, 0, 0],
+            ..full
+        },
+        Placed {
+            size: [63, 8, 1],
+            ..full
+        },
+    ] {
+        assert!(!covers_upload(partial, color, slab(64), &upload));
+    }
+    assert!(!covers_upload(
+        full,
+        vk::ImageAspectFlags::DEPTH,
+        slab(64),
+        &upload
+    ));
+    assert!(!covers_upload(full, color, slab(32), &upload));
+    assert!(!covers_upload(full, color, None, &upload));
 }

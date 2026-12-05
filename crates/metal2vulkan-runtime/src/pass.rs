@@ -788,7 +788,71 @@ thread_local! {
     pub(crate) static TARGET_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// Whether the attachment's initial load consumes none of the imported level's texels.
+pub(crate) fn discards_import(
+    load: vk::AttachmentLoadOp,
+    area: [u32; 2],
+    reach: [u32; 2],
+    extent: [u32; 2],
+) -> bool {
+    matches!(load, vk::AttachmentLoadOp::CLEAR | vk::AttachmentLoadOp::DONT_CARE)
+        && area == extent
+        && reach == extent
+}
+
 impl Pass {
+    /// Where this pass is a single-target, single-sample, non-resolving, non-stand-in full-extent
+    /// colour clear or discard load with a store on an imported (non-exported) copied-over texture's base level and
+    /// layer, returns that texture's `TextureInner::id()`. A segment whose first use of that
+    /// texture is this pass may safely cancel its leading buffer-to-image upload once `pass.begin`
+    /// has been recorded (`crate::over::Overs::cancel_first_discard_lean`).
+    pub(crate) fn discarded_imported_target(&self) -> Option<u32> {
+        if self.depth.is_some()
+            || self.stencil.is_some()
+            || self.resolving
+            || self.layers != 1
+            || self.samples != vk::SampleCountFlags::TYPE_1
+        {
+            return None;
+        }
+        let mut color_iter = self.colors.iter().flatten();
+        let target = color_iter.next()?;
+        if color_iter.next().is_some() {
+            return None;
+        }
+        if target.resolve.is_some()
+            || target.stand_in.is_some()
+            || target.store != vk::AttachmentStoreOp::STORE
+        {
+            return None;
+        }
+        let a = &target.attachment;
+        if a.aspects != vk::ImageAspectFlags::COLOR
+            || a.level != 0
+            || a.layer != 0
+            || a.layers != 1
+            || a.volume
+            || !discards_import(target.load, self.area, self.reach, a.extent)
+        {
+            return None;
+        }
+        let inner = TextureObject::object(&target.texture);
+        if !inner.copied_shared() {
+            return None;
+        }
+        let (_, copy) = inner.copied_over()?;
+        if !copy.imported
+            || copy.exported
+            || a.image != copy.image
+            || copy.region.image_extent.width != a.extent[0]
+            || copy.region.image_extent.height != a.extent[1]
+            || copy.region.image_extent.depth != 1
+        {
+            return None;
+        }
+        Some(inner.id())
+    }
+
     /// Every attachment's image once, colors first: the stencil attachment's only where there is
     /// no depth attachment, whose image it otherwise is.
     pub(crate) fn targets(&self) -> impl Iterator<Item = &Target> {
@@ -848,12 +912,14 @@ impl Pass {
         command: vk::CommandBuffer,
         resumed: bool,
     ) {
-        let colors: Vec<vk::RenderingAttachmentInfo> = (self.colors.iter())
-            .map(|c| {
-                c.as_ref()
-                    .map_or_else(Default::default, |t| t.info(resumed))
-            })
-            .collect();
+        // Pass::check builds these slots from the fixed-size Metal descriptor, holes included.
+        let mut slots = [vk::RenderingAttachmentInfo::default(); MAX_COLOR_ATTACHMENTS];
+        let colors = &mut slots[..self.colors.len()];
+        for (slot, target) in colors.iter_mut().zip(&self.colors) {
+            if let Some(target) = target {
+                *slot = target.info(resumed);
+            }
+        }
         let depth = self.depth.as_ref().map(|t| t.info(resumed));
         let stencil = self.stencil.as_ref().map(|t| t.info(resumed));
         let [width, height] = self.reach;
@@ -863,7 +929,7 @@ impl Pass {
                 extent: vk::Extent2D { width, height },
             })
             .layer_count(self.layers)
-            .color_attachments(&colors);
+            .color_attachments(colors);
         if let Some(depth) = &depth {
             info = info.depth_attachment(depth);
         }
@@ -886,7 +952,11 @@ impl Pass {
     /// [`Refusal::SamplePositions`]; [`Gap::RenderPass`]; what a marked plane's stand-in refuses
     /// (`TextureObject::stand_in`);
     /// [`Error::Vulkan`] where an attachment's view or a stand-in cannot be made.
-    pub(crate) fn check(core: &Arc<Core>, d: &RenderPassDescriptor) -> Result<Pass, Error> {
+    pub(crate) fn check(
+        core: &Arc<Core>,
+        d: &RenderPassDescriptor,
+        mut colors: Vec<Option<Target>>,
+    ) -> Result<Pass, Error> {
         let gap = |kind| Error::Unsupported(Gap::RenderPass { kind });
         // Metal's 0 and 1 both render the attachment's slice alone.
         let layers = d.render_target_array_length.max(1);
@@ -902,7 +972,7 @@ impl Pass {
                 return Err(Error::Refused(Refusal::OtherDevice));
             }
         }
-        let mut colors = Vec::new();
+        colors.clear();
         let mut any_resolve = false;
         for (index, c) in d.color_attachments.iter().enumerate() {
             let Some(texture) = &c.texture else {

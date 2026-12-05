@@ -582,6 +582,8 @@ struct Batch {
     /// What its segments wrote of buffers under textures over a buffer in an image of their own
     /// (`crate::over`).
     leans: Leans,
+    /// Valid only between adjacent segments staged in this batch.
+    stored_import: Option<(vk::Image, over::Span)>,
     /// The copies into those textures' images its upload makes first: one for each texture a
     /// segment leans on the leading copy for (over an exported block, one an event owes,
     /// `crate::over::ExportedOvers`), and, taken as it goes ([`WorkState::close`]), each
@@ -2029,6 +2031,7 @@ impl WorkState {
             held: false,
             watch: Vec::new(),
             leans: Leans::default(),
+            stored_import: None,
             overs: Vec::new(),
             backs: Vec::new(),
             written: Vec::new(),
@@ -2069,11 +2072,24 @@ impl WorkState {
                 group.reached.push(buffer.clone());
             }
         }
+        let uninterrupted = segment.waits.is_empty() && segment.signals.is_empty()
+            && segment.binary.is_empty() && segment.handed.is_empty() && segment.aliased.is_none();
         for copy in segment.overs.leaning() {
-            if !group.overs.iter().any(|kept| kept.image == copy.image) {
+            if group.overs.iter().any(|kept| kept.image == copy.image) {
+                continue;
+            }
+            // The batch conflict check has already excluded intervening writes. Copied-over
+            // images have one color level and slice, pinned through retirement. A matching
+            // image and allocation span therefore name the same stored subresource.
+            if uninterrupted && copy.imported && !copy.exported
+                && group.stored_import == Some((copy.image, copy.memory))
+            {
+                counters.retained_import();
+            } else {
                 group.overs.push(copy);
             }
         }
+        group.stored_import = if uninterrupted { segment.overs.stored_import } else { None };
         if !segment.handed.is_empty() {
             let part = group.starts.len();
             if group.handed.len() <= part {
@@ -2633,6 +2649,7 @@ impl Batch {
             held: false,
             watch: Vec::new(),
             leans: Leans::default(),
+            stored_import: None,
             overs: Vec::new(),
             backs: Vec::new(),
             written: Vec::new(),

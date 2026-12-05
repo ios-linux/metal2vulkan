@@ -339,7 +339,8 @@ pub(crate) mod on_device {
     }
 
     /// Triangles land where Metal's clip space puts them, through a scissor rectangle and a
-    /// viewport; the pass is three barriers, no pipeline made and no byte copied.
+    /// viewport. A changed clip records only its scissor, an equivalent clip records neither
+    /// command, and the pass needs one barrier, no new pipeline and no copy.
     #[test]
     fn every_device_draws_triangles_where_metal_puts_them() {
         let Some(library) = examples() else {
@@ -387,6 +388,17 @@ pub(crate) mod on_device {
                 index_type: IndexType::UInt16,
             };
             draw(encoder.draw_indexed_primitives(PrimitiveType::Triangle, 3, indexed, 1, 0, 0));
+            assert_eq!(encoder.clip_commands, [1, 2], "{name}: only the clip changed");
+            // The plural setter cuts this oversized rectangle to the same bottom-right quarter.
+            draw(encoder.set_scissor_rects(&[ScissorRect {
+                x: 4,
+                y: 4,
+                width: u64::MAX,
+                height: u64::MAX,
+            }]));
+            // The green triangle covers only the top half, outside that clip.
+            draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+            assert_eq!(encoder.clip_commands, [1, 2], "{name}: repeated effective clip");
             // The whole target in white, through the bottom-left quarter's viewport, which cuts
             // it to its pixels.
             encoder.set_scissor_rect(ScissorRect {
@@ -405,6 +417,7 @@ pub(crate) mod on_device {
             }));
             encoder.set_cull_mode(CullMode::None);
             draw(encoder.draw_primitives(PrimitiveType::Triangle, 6, 3, 1, 0));
+            assert_eq!(encoder.clip_commands, [2, 3], "{name}: viewport and clip");
             encoder.end_encoding();
             run(name, &command_buffer);
             let after = counters.metrics();
@@ -425,7 +438,7 @@ pub(crate) mod on_device {
                 _ => BLUE,
             });
             assert_eq!(read(&color, 4), want, "{name}: the texels");
-            println!("{name}: three draws in one pass, 1 barrier, no pipeline made");
+            println!("{name}: four draws in one pass, 1 barrier, no pipeline made");
         });
     }
 
@@ -1382,6 +1395,1370 @@ pub(crate) mod on_device {
         });
     }
 
+    /// Lists share restart disabled, strips share restart enabled, including across binds.
+    #[cfg(feature = "experimental-gpu-tests")]
+    #[test]
+    fn every_device_records_only_changed_primitive_restart() {
+        use crate::PrimitiveType::{Line, LineStrip, Triangle, TriangleStrip};
+        use metal2vulkan::metal::BlendFactor;
+
+        let library = examples().expect("the runtime examples fixture");
+        let plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        let mut tinted = plain.clone();
+        let attachment = tinted.color_attachments[0].as_mut().expect("color zero");
+        attachment.blending_enabled = true;
+        attachment.source_rgb_blend_factor = BlendFactor::BlendColor;
+        each_device("primitive_restart", |name, _, device| {
+            let plain = state(name, &device, &plain);
+            let tinted = state(name, &device, &tinted);
+            let mut buffers = Buffers::new(&device);
+            let (positions, colors) = vertices(&device, &mut buffers);
+            // Neither side of the restart contains a complete triangle.
+            let indices = buffers.of(&device, &[6, 0, 7, 0, 255, 255, 8, 0]);
+            let color = target(
+                &device,
+                PixelFormat::RGBA8Unorm,
+                TextureUsage::RENDER_TARGET,
+            );
+            let queue = device.new_command_queue(2).expect("a queue");
+            let cb = queue.command_buffer().expect("a command buffer");
+            let mut pass = pass(&color, None);
+            let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
+            let kinds = [
+                Triangle,
+                Line,
+                Triangle,
+                TriangleStrip,
+                LineStrip,
+                TriangleStrip,
+                TriangleStrip,
+                Triangle,
+            ];
+            for y in [0u32, SIDE / 2] {
+                let mut encoder = cb.render_command_encoder(&pass).expect("a render encoder");
+                draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
+                draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
+                encoder.set_blend_color(0.0, 1.0, 0.0, 1.0);
+                let mut paired_commands = 0usize;
+                for (x, kind) in kinds.iter().copied().enumerate() {
+                    draw(
+                        encoder.set_render_pipeline_state(if (x % 2 == 0) == (y == 0) {
+                            &tinted
+                        } else {
+                            &plain
+                        }),
+                    );
+                    encoder.set_scissor_rect(ScissorRect {
+                        x: x as u64,
+                        y: u64::from(y),
+                        width: 1,
+                        height: u64::from(SIDE / 2),
+                    });
+                    if x == 5 {
+                        let indexed = IndexBuffer {
+                            buffer: &indices,
+                            offset: 0,
+                            index_type: IndexType::UInt16,
+                        };
+                        draw(encoder.draw_indexed_primitives(kind, 4, indexed, 1, 0, 0));
+                    } else if matches!(kind, Line | LineStrip) {
+                        // Vertices 5 and 6 form a line outside this column.
+                        draw(encoder.draw_primitives(kind, 5, 2, 1, 0));
+                    } else {
+                        draw(encoder.draw_primitives(kind, 6, 3, 1, 0));
+                    }
+                    if x == 0 || kinds[x - 1] != kind {
+                        paired_commands += 2;
+                    }
+                    // The second encoder inherits triangle list with restart disabled.
+                    let inherited = usize::from(y != 0);
+                    let enables = [1usize, 1, 1, 2, 2, 2, 2, 3][x];
+                    assert_eq!(
+                        encoder.assembly_commands,
+                        [paired_commands / 2 - inherited, enables - inherited],
+                        "{name}: ({x}, {y})"
+                    );
+                }
+                assert_eq!(
+                    (
+                        paired_commands,
+                        encoder.assembly_commands.iter().sum::<usize>()
+                    ),
+                    (14, if y == 0 { 10 } else { 8 })
+                );
+                encoder.end_encoding();
+                pass.color_attachments[0].load_action = crate::LoadAction::Load;
+            }
+            run(name, &cb);
+            let want = texels(|x, y| match x {
+                0 | 2 | 6 if y < SIDE / 2 => GREEN,
+                3 | 7 if y >= SIDE / 2 => GREEN,
+                0 | 2 | 3 | 6 | 7 => WHITE,
+                _ => BLACK,
+            });
+            assert_eq!(read(&color, 4), want, "{name}: RGBA bytes");
+        });
+    }
+
+    /// Alternate plain and green-tinted pipelines while repeating both facing setters.
+    #[test]
+    fn every_device_records_only_changed_triangle_facing() {
+        use metal2vulkan::metal::{BlendFactor, Winding};
+
+        let library = examples().expect("the runtime examples fixture");
+        let plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        let mut tinted = plain.clone();
+        let attachment = tinted.color_attachments[0].as_mut().expect("color zero");
+        attachment.blending_enabled = true;
+        attachment.source_rgb_blend_factor = BlendFactor::BlendColor;
+        each_device("triangle_facing", |name, _, device| {
+            let plain = state(name, &device, &plain);
+            let tinted = state(name, &device, &tinted);
+            let mut buffers = Buffers::new(&device);
+            let (positions, colors) = vertices(&device, &mut buffers);
+            let color = target(
+                &device,
+                PixelFormat::RGBA8Unorm,
+                TextureUsage::RENDER_TARGET,
+            );
+            let queue = device.new_command_queue(2).expect("a queue");
+            let cb = queue.command_buffer().expect("a command buffer");
+            let mut pass = pass(&color, None);
+            let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
+            for y in [0, SIDE / 2] {
+                let mut encoder = cb.render_command_encoder(&pass).expect("a render encoder");
+                draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
+                draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
+                encoder.set_blend_color(0.0, 1.0, 0.0, 1.0);
+                for x in 0..SIDE {
+                    let pipeline = if x % 2 == 0 { &tinted } else { &plain };
+                    draw(encoder.set_render_pipeline_state(pipeline));
+                    encoder.set_cull_mode(match x {
+                        0 => CullMode::None,
+                        1..=4 => CullMode::Front,
+                        _ => CullMode::Back,
+                    });
+                    encoder.set_front_facing_winding(if (3..=6).contains(&x) {
+                        Winding::CounterClockwise
+                    } else {
+                        Winding::Clockwise
+                    });
+                    encoder.set_scissor_rect(ScissorRect {
+                        x: u64::from(x),
+                        y: u64::from(y),
+                        width: 1,
+                        height: u64::from(SIDE / 2),
+                    });
+                    draw(encoder.draw_primitives(PrimitiveType::Triangle, 6, 3, 1, 0));
+                    let culls = [1, 2, 2, 2, 2, 3, 3, 3][x as usize];
+                    // Both rows start and finish clockwise in the same segment.
+                    let faces = [1, 1, 1, 2, 2, 2, 2, 3][x as usize] - usize::from(y != 0);
+                    assert_eq!(encoder.facing_commands, [culls, faces], "{name}: ({x}, {y})");
+                }
+                encoder.end_encoding();
+                pass.color_attachments[0].load_action = crate::LoadAction::Load;
+            }
+            run(name, &cb);
+            let want = texels(|x, _| match x {
+                3 | 4 | 7 => BLACK,
+                0 | 2 | 6 => GREEN,
+                _ => WHITE,
+            });
+            assert_eq!(read(&color, 4), want, "{name}: RGBA bytes");
+        });
+    }
+
+    #[cfg(all(feature = "experimental-gpu-tests", m2v_cpu_icd))]
+    #[test]
+    fn every_device_reuses_triangle_facing_across_render_passes() {
+        use metal2vulkan::metal::Winding;
+
+        let library = examples().expect("the runtime examples fixture");
+        let d = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        each_device("facing_across_render_passes", |name, _, device| {
+            let pipeline = state(name, &device, &d);
+            let mut buffers = Buffers::new(&device);
+            let (positions, colors) = vertices(&device, &mut buffers);
+            let queue = device.new_command_queue(2).expect("a queue");
+            let render = |fresh: bool| {
+                let color = target(
+                    &device,
+                    PixelFormat::RGBA8Unorm,
+                    TextureUsage::RENDER_TARGET,
+                );
+                let mut pass = pass(&color, None);
+                let cb = queue.command_buffer().expect("a command buffer");
+                let event = device.new_event().expect("an event");
+                let mut total = [0; 2];
+                for x in 0..SIDE {
+                    // Column four repeats both values across a mandatory segment boundary.
+                    if x > 0 && (fresh || x == 4) {
+                        cb.encode_signal_event(&event, u64::from(x)).unwrap();
+                    }
+                    let mut encoder = cb.render_command_encoder(&pass).expect("a render encoder");
+                    encoder.set_render_pipeline_state(&pipeline).unwrap();
+                    encoder.set_vertex_buffer(Some(&positions), 0, 0).unwrap();
+                    encoder.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
+                    encoder.set_cull_mode(match x {
+                        0..=4 => CullMode::Back,
+                        5 | 6 => CullMode::Front,
+                        _ => CullMode::None,
+                    });
+                    encoder.set_front_facing_winding(if (2..=5).contains(&x) {
+                        Winding::CounterClockwise
+                    } else {
+                        Winding::Clockwise
+                    });
+                    encoder.set_scissor_rect(ScissorRect {
+                        x: u64::from(x),
+                        y: 0,
+                        width: 1,
+                        height: u64::from(SIDE),
+                    });
+                    encoder
+                        .draw_primitives(PrimitiveType::Triangle, 6, 3, 1, 0)
+                        .unwrap();
+                    let counts = encoder.facing_commands;
+                    assert_eq!(
+                        counts,
+                        [
+                            usize::from(fresh || matches!(x, 0 | 4 | 5 | 7)),
+                            usize::from(fresh || matches!(x, 0 | 2 | 4 | 6)),
+                        ],
+                        "{name}: column {x}, fresh={fresh}"
+                    );
+                    total[0] += counts[0];
+                    total[1] += counts[1];
+                    encoder.end_encoding();
+                    pass.color_attachments[0].load_action = crate::LoadAction::Load;
+                }
+                run(name, &cb);
+                (total, read(&color, 4))
+            };
+            let (before, reference) = render(true);
+            let (after, pixels) = render(false);
+            assert_eq!((before, after), ([8, 8], [4, 4]), "{name}: facing commands");
+            assert_eq!(pixels, reference, "{name}: RGBA against fresh segments");
+            let expected = texels(|x, _| if matches!(x, 0 | 1 | 5) { BLACK } else { WHITE });
+            assert_eq!(pixels, expected, "{name}: RGBA bytes");
+        });
+    }
+
+    #[cfg(all(feature = "experimental-gpu-tests", m2v_cpu_icd))]
+    #[test]
+    fn every_device_reuses_input_assembly_across_render_passes() {
+        use crate::PrimitiveType::{Line, LineStrip, Triangle, TriangleStrip};
+
+        let library = examples().expect("the runtime examples fixture");
+        let d = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        each_device("assembly_across_render_passes", |name, _, device| {
+            let pipeline = state(name, &device, &d);
+            let mut buffers = Buffers::new(&device);
+            let (positions, colors) = vertices(&device, &mut buffers);
+            let indices = buffers.of(&device, &[6, 0, 7, 0, 255, 255, 8, 0]);
+            let queue = device.new_command_queue(2).expect("a queue");
+            let render = |fresh: bool| {
+                let color = target(
+                    &device,
+                    PixelFormat::RGBA8Unorm,
+                    TextureUsage::RENDER_TARGET,
+                );
+                let mut pass = pass(&color, None);
+                let cb = queue.command_buffer().expect("a command buffer");
+                let event = device.new_event().expect("an event");
+                let mut total = [0; 2];
+                for x in 0..SIDE {
+                    // Column four repeats both values across a mandatory segment boundary.
+                    if x > 0 && (fresh || x == 4) {
+                        cb.encode_signal_event(&event, u64::from(x)).unwrap();
+                    }
+                    let mut encoder = cb.render_command_encoder(&pass).expect("a render encoder");
+                    encoder.set_render_pipeline_state(&pipeline).unwrap();
+                    encoder.set_vertex_buffer(Some(&positions), 0, 0).unwrap();
+                    encoder.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
+                    encoder.set_scissor_rect(ScissorRect {
+                        x: u64::from(x),
+                        y: 0,
+                        width: 1,
+                        height: u64::from(SIDE),
+                    });
+                    let kind = match x {
+                        0 | 1 | 7 => Triangle,
+                        2 => Line,
+                        3..=5 => TriangleStrip,
+                        _ => LineStrip,
+                    };
+                    if x == 5 {
+                        // The restart splits the strip before either side forms a triangle.
+                        let indexed = IndexBuffer {
+                            buffer: &indices,
+                            offset: 0,
+                            index_type: IndexType::UInt16,
+                        };
+                        encoder
+                            .draw_indexed_primitives(kind, 4, indexed, 1, 0, 0)
+                            .unwrap();
+                    } else if matches!(kind, Line | LineStrip) {
+                        encoder.draw_primitives(kind, 5, 2, 1, 0).unwrap();
+                    } else {
+                        encoder.draw_primitives(kind, 6, 3, 1, 0).unwrap();
+                    }
+                    let counts = encoder.assembly_commands;
+                    assert_eq!(
+                        counts,
+                        [
+                            usize::from(fresh || matches!(x, 0 | 2 | 3 | 4 | 6 | 7)),
+                            usize::from(fresh || matches!(x, 0 | 3 | 4 | 7)),
+                        ],
+                        "{name}: column {x}, fresh={fresh}"
+                    );
+                    total[0] += counts[0];
+                    total[1] += counts[1];
+                    encoder.end_encoding();
+                    pass.color_attachments[0].load_action = crate::LoadAction::Load;
+                }
+                run(name, &cb);
+                (total, read(&color, 4))
+            };
+            let (before, reference) = render(true);
+            let (after, pixels) = render(false);
+            assert_eq!((before, after), ([8, 8], [6, 4]), "{name}: assembly commands");
+            assert_eq!(pixels, reference, "{name}: RGBA against fresh segments");
+            let expected = texels(|x, _| if matches!(x, 2 | 5 | 6) { BLACK } else { WHITE });
+            assert_eq!(pixels, expected, "{name}: RGBA bytes");
+        });
+    }
+
+    #[cfg(all(feature = "experimental-gpu-tests", m2v_cpu_icd))]
+    #[test]
+    fn every_device_reuses_depth_bias_across_render_passes() {
+        let library = examples().expect("the runtime examples fixture");
+        let mut desc = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        desc.depth_format = Some(PixelFormat::Depth32Float);
+        each_device("depth_bias_across_render_passes", |name, _, device| {
+            let pipeline = state(name, &device, &desc);
+            let mut tests = DepthStencilDescriptor::default();
+            tests.depth_compare_function = CompareFunction::Less;
+            let tests = device.new_depth_stencil_state(&tests);
+            let mut buffers = Buffers::new(&device);
+            let (positions, colors) = vertices(&device, &mut buffers);
+            let queue = device.new_command_queue(2).expect("a queue");
+            let render = |fresh: bool| {
+                let color = target(
+                    &device,
+                    PixelFormat::RGBA8Unorm,
+                    TextureUsage::RENDER_TARGET,
+                );
+                let mut pass = pass(&color, None);
+                pass.depth_attachment.texture = Some(target(
+                    &device,
+                    PixelFormat::Depth32Float,
+                    TextureUsage::RENDER_TARGET,
+                ));
+                pass.depth_attachment.load_action = crate::LoadAction::Clear;
+                pass.depth_attachment.clear_depth = 0.28125;
+                let cb = queue.command_buffer().expect("a command buffer");
+                let event = device.new_event().expect("an event");
+                let mut total = [0; 2];
+                for x in 0..SIDE {
+                    if x > 0 && (fresh || x == 4) {
+                        cb.encode_signal_event(&event, u64::from(x)).unwrap();
+                    }
+                    let mut encoder = cb.render_command_encoder(&pass).expect("a render encoder");
+                    encoder.set_render_pipeline_state(&pipeline).unwrap();
+                    encoder.set_depth_stencil_state(Some(&tests)).unwrap();
+                    encoder.set_vertex_buffer(Some(&positions), 0, 0).unwrap();
+                    encoder.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
+                    encoder
+                        .set_viewport(Viewport {
+                            origin_x: 0.0,
+                            origin_y: 0.0,
+                            width: f64::from(SIDE),
+                            height: f64::from(SIDE),
+                            znear: 0.25,
+                            zfar: 1.0,
+                        })
+                        .unwrap();
+                    encoder.set_scissor_rect(ScissorRect {
+                        x: u64::from(x),
+                        y: 0,
+                        width: 1,
+                        height: u64::from(SIDE),
+                    });
+                    match x {
+                        2 | 6 => {} // New encoders default to disabled.
+                        0 | 1 => encoder.set_depth_bias(8_388_608.0, 0.0, 0.0625),
+                        _ => encoder.set_depth_bias(8_388_608.0, 0.0, 0.015625),
+                    }
+                    encoder
+                        .draw_primitives(PrimitiveType::Triangle, 6, 3, 1, 0)
+                        .unwrap();
+                    let counts = encoder.bias_commands;
+                    assert_eq!(
+                        counts,
+                        [
+                            usize::from(if fresh {
+                                !matches!(x, 2 | 6)
+                            } else {
+                                matches!(x, 0 | 3 | 4)
+                            }),
+                            usize::from(fresh || matches!(x, 0 | 2 | 3 | 4 | 6 | 7)),
+                        ],
+                        "{name}: column {x}, fresh={fresh}"
+                    );
+                    total[0] += counts[0];
+                    total[1] += counts[1];
+                    encoder.end_encoding();
+                    pass.color_attachments[0].load_action = crate::LoadAction::Load;
+                }
+                run(name, &cb);
+                (total, read(&color, 4))
+            };
+            let (before, reference) = render(true);
+            let (after, pixels) = render(false);
+            assert_eq!((before, after), ([6, 8], [3, 6]), "{name}: bias commands");
+            assert_eq!(pixels, reference, "{name}: RGBA against fresh segments");
+            assert_eq!(
+                pixels,
+                texels(|x, _| if x < 2 { BLACK } else { WHITE }),
+                "{name}: RGBA bytes"
+            );
+        });
+    }
+
+    /// Bias moves white triangles across the depth threshold in selected columns.
+    #[test]
+    fn every_device_records_depth_bias_only_when_needed() {
+        use metal2vulkan::metal::BlendFactor;
+
+        let library = examples().expect("the runtime examples fixture");
+        let mut plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        plain.depth_format = Some(PixelFormat::Depth32Float);
+        let mut tinted = plain.clone();
+        let attachment = tinted.color_attachments[0].as_mut().expect("color zero");
+        attachment.blending_enabled = true;
+        attachment.source_rgb_blend_factor = BlendFactor::BlendColor;
+        each_device("depth_bias_commands", |name, _, device| {
+            let plain = state(name, &device, &plain);
+            let tinted = state(name, &device, &tinted);
+            let mut buffers = Buffers::new(&device);
+            let (positions, colors) = vertices(&device, &mut buffers);
+            let color = target(
+                &device,
+                PixelFormat::RGBA8Unorm,
+                TextureUsage::RENDER_TARGET,
+            );
+            let depth = target(
+                &device,
+                PixelFormat::Depth32Float,
+                TextureUsage::RENDER_TARGET,
+            );
+            let mut tests = DepthStencilDescriptor::default();
+            tests.depth_compare_function = CompareFunction::Less;
+            let tests = device.new_depth_stencil_state(&tests);
+            let queue = device.new_command_queue(2).expect("a queue");
+            let cb = queue.command_buffer().expect("a command buffer");
+            let mut pass = pass(&color, None);
+            pass.depth_attachment.texture = Some(depth);
+            pass.depth_attachment.clear_depth = 0.28125;
+            let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
+            for y in [0, SIDE / 2] {
+                let mut encoder = cb.render_command_encoder(&pass).expect("a render encoder");
+                draw(encoder.set_depth_stencil_state(Some(&tests)));
+                draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
+                draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
+                encoder.set_blend_color(0.0, 1.0, 0.0, 1.0);
+                draw(encoder.set_viewport(Viewport {
+                    origin_x: 0.0,
+                    origin_y: 0.0,
+                    width: f64::from(SIDE),
+                    height: f64::from(SIDE),
+                    znear: 0.25,
+                    zfar: 1.0,
+                }));
+                for x in 0..SIDE {
+                    let pipeline = if x % 2 == 0 { &tinted } else { &plain };
+                    draw(encoder.set_render_pipeline_state(pipeline));
+                    match x {
+                        1 | 3 => encoder.set_depth_bias(8_388_608.0, 0.0, 0.0625),
+                        2 | 7 => encoder.set_depth_bias(8_388_608.0, 0.0, 0.015625),
+                        5 => encoder.set_depth_bias(0.0, 0.0, 0.0),
+                        6 => encoder.set_depth_bias(0.0, 0.0, 0.0625),
+                        _ => {}
+                    }
+                    encoder.set_scissor_rect(ScissorRect {
+                        x: u64::from(x),
+                        y: u64::from(y),
+                        width: 1,
+                        height: u64::from(SIDE / 2),
+                    });
+                    if x == 3 {
+                        // Vertices 5 and 6 lie on the left edge, outside this column.
+                        draw(encoder.draw_primitives(PrimitiveType::Line, 5, 2, 1, 0));
+                    } else {
+                        draw(encoder.draw_primitives(PrimitiveType::Triangle, 6, 3, 1, 0));
+                    }
+                    let factors = [0, 1, 2, 2, 3, 3, 3, 4][x as usize];
+                    let enables = [1, 2, 2, 3, 4, 5, 5, 6][x as usize];
+                    assert_eq!(encoder.bias_commands, [factors, enables], "{name}: ({x}, {y})");
+                }
+                encoder.end_encoding();
+                pass.color_attachments[0].load_action = crate::LoadAction::Load;
+            }
+            run(name, &cb);
+            let want = texels(|x, _| match x {
+                0 | 2 | 6 => GREEN,
+                5 | 7 => WHITE,
+                _ => BLACK,
+            });
+            assert_eq!(read(&color, 4), want, "{name}: RGBA bytes");
+        });
+    }
+
+    /// White triangles expose the selected constant RGB exactly. Opaque triangles between
+    /// them exercise setters while constants are static and the return to dynamic state.
+    #[test]
+    fn every_device_records_blend_constants_only_for_pipelines_that_use_them() {
+        use metal2vulkan::metal::BlendFactor;
+
+        let Some(library) = examples() else {
+            return;
+        };
+        let plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        let mut blended = plain.clone();
+        let attachment = blended.color_attachments[0].as_mut().expect("color zero");
+        attachment.blending_enabled = true;
+        attachment.source_rgb_blend_factor = BlendFactor::BlendColor;
+        each_device("blend_constants", |name, _, device| {
+            let plain = state(name, &device, &plain);
+            let blended = state(name, &device, &blended);
+            let mut buffers = Buffers::new(&device);
+            let (positions, colors) = vertices(&device, &mut buffers);
+            let color = target(
+                &device,
+                PixelFormat::RGBA8Unorm,
+                TextureUsage::RENDER_TARGET,
+            );
+            let queue = device.new_command_queue(4).expect("a queue");
+            let cb = queue.command_buffer().expect("a command buffer");
+            let mut pass = pass(&color, None);
+            let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
+            for y in [0, SIDE / 2] {
+                let mut encoder = cb.render_command_encoder(&pass).expect("a render encoder");
+                draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
+                draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
+                for (x, count) in [1, 1, 1, 1, 2, 2, 3, 4].into_iter().enumerate() {
+                    let pipeline = match x {
+                        1..=3 | 5 => &plain,
+                        _ => &blended,
+                    };
+                    draw(encoder.set_render_pipeline_state(pipeline));
+                    match x {
+                        1 | 7 => encoder.set_blend_color(0.0, 1.0, 0.0, 1.0),
+                        2 => encoder.set_blend_color(1.0, 0.0, 0.0, 1.0),
+                        3 => encoder.set_blend_color(0.0, 0.0, 1.0, 1.0),
+                        _ => {}
+                    }
+                    encoder.set_scissor_rect(ScissorRect {
+                        x: x as u64,
+                        y: u64::from(y),
+                        width: 1,
+                        height: u64::from(SIDE / 2),
+                    });
+                    draw(encoder.draw_primitives(PrimitiveType::Triangle, 6, 3, 1, 0));
+                    assert_eq!(encoder.blend_commands, count, "{name}: ({x}, {y})");
+                }
+                encoder.end_encoding();
+                pass.color_attachments[0].load_action = crate::LoadAction::Load;
+            }
+            run(name, &cb);
+            let want = texels(|x, _| match x {
+                0 => BLACK,
+                4 | 6 => BLUE,
+                7 => GREEN,
+                _ => WHITE,
+            });
+            assert_eq!(read(&color, 4), want, "{name}: RGBA bytes");
+        });
+    }
+
+    #[cfg(all(feature = "experimental-gpu-tests", m2v_cpu_icd))]
+    #[test]
+    fn every_device_reuses_blend_constants_across_render_passes() {
+        use metal2vulkan::metal::BlendFactor;
+
+        let library = examples().expect("the runtime examples fixture");
+        let plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        let mut tinted = plain.clone();
+        let attachment = tinted.color_attachments[0].as_mut().expect("color zero");
+        attachment.blending_enabled = true;
+        attachment.source_rgb_blend_factor = BlendFactor::BlendColor;
+        each_device("blend_constants_across_render_passes", |name, _, device| {
+            let plain = state(name, &device, &plain);
+            let tinted = state(name, &device, &tinted);
+            let mut buffers = Buffers::new(&device);
+            let (positions, colors) = vertices(&device, &mut buffers);
+            let queue = device.new_command_queue(2).expect("a queue");
+            let render = |fresh: bool| {
+                let color = target(
+                    &device,
+                    PixelFormat::RGBA8Unorm,
+                    TextureUsage::RENDER_TARGET,
+                );
+                let mut pass = pass(&color, None);
+                let cb = queue.command_buffer().expect("a command buffer");
+                let event = device.new_event().expect("an event");
+                let mut total = 0;
+                for x in 0..SIDE {
+                    if x > 0 && (fresh || x == 4) {
+                        cb.encode_signal_event(&event, u64::from(x)).unwrap();
+                    }
+                    let mut encoder = cb.render_command_encoder(&pass).expect("a render encoder");
+                    let pipeline = if x == 2 { &plain } else { &tinted };
+                    encoder.set_render_pipeline_state(pipeline).unwrap();
+                    encoder.set_vertex_buffer(Some(&positions), 0, 0).unwrap();
+                    encoder.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
+                    match x {
+                        0..=4 => encoder.set_blend_color(0.0, 1.0, 0.0, 1.0),
+                        5 => encoder.set_blend_color(0.0, 0.0, 1.0, 1.0),
+                        _ => {} // Each encoder starts with Metal's zero blend color.
+                    }
+                    encoder.set_scissor_rect(ScissorRect {
+                        x: u64::from(x),
+                        y: 0,
+                        width: 1,
+                        height: u64::from(SIDE),
+                    });
+                    encoder
+                        .draw_primitives(PrimitiveType::Triangle, 6, 3, 1, 0)
+                        .unwrap();
+                    let expected = if fresh {
+                        x != 2
+                    } else {
+                        matches!(x, 0 | 3..=6)
+                    };
+                    assert_eq!(
+                        encoder.blend_commands,
+                        usize::from(expected),
+                        "{name}: column {x}, fresh={fresh}"
+                    );
+                    total += encoder.blend_commands;
+                    encoder.end_encoding();
+                    pass.color_attachments[0].load_action = crate::LoadAction::Load;
+                }
+                run(name, &cb);
+                (total, read(&color, 4))
+            };
+            let (before, reference) = render(true);
+            let (after, pixels) = render(false);
+            assert_eq!((before, after), (7, 5), "{name}: blend commands");
+            assert_eq!(pixels, reference, "{name}: RGBA against fresh segments");
+            let expected = texels(|x, _| match x {
+                2 => WHITE,
+                5 => BLUE,
+                6 | 7 => BLACK,
+                _ => GREEN,
+            });
+            assert_eq!(pixels, expected, "{name}: RGBA bytes");
+        });
+    }
+
+    /// Repeated setters on white triangles, with a static bind between dynamic draws.
+    #[cfg(all(feature = "experimental-gpu-tests", m2v_cpu_icd))]
+    #[test]
+    fn every_device_elides_repeated_blend_color() {
+        use metal2vulkan::metal::BlendFactor;
+
+        let library = examples().expect("the runtime examples fixture");
+        let plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        let mut tinted = plain.clone();
+        let attachment = tinted.color_attachments[0].as_mut().expect("color zero");
+        attachment.blending_enabled = true;
+        attachment.source_rgb_blend_factor = BlendFactor::BlendColor;
+        each_device("repeated_blend_color", |name, _, device| {
+            let plain = state(name, &device, &plain);
+            let tinted = state(name, &device, &tinted);
+            let mut buffers = Buffers::new(&device);
+            let (positions, colors) = vertices(&device, &mut buffers);
+            let queue = device.new_command_queue(2).expect("a queue");
+            let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
+            let render = |force_dirty: bool| {
+                let color = target(
+                    &device,
+                    PixelFormat::RGBA8Unorm,
+                    TextureUsage::RENDER_TARGET,
+                );
+                let cb = queue.command_buffer().expect("a command buffer");
+                let mut pass = pass(&color, None);
+                let mut commands = 0usize;
+                for y in [0u32, SIDE / 2] {
+                    let mut encoder = cb.render_command_encoder(&pass).expect("a render encoder");
+                    draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
+                    draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
+                    for x in 0u32..SIDE {
+                        let pipeline = if x == 2 { &plain } else { &tinted };
+                        draw(encoder.set_render_pipeline_state(pipeline));
+                        if force_dirty {
+                            encoder.forget_recorded_blend_constants();
+                            // Restore the old setter's unconditional dirty bit with an
+                            // intervening value that no draw consumes.
+                            encoder.set_blend_color(1.0, 0.0, 0.0, 1.0);
+                        }
+                        let red = if x >= 4 { -0.0f32 } else { 0.0f32 };
+                        let (green, blue) = if (x < 5) == (y == 0) {
+                            (1.0f32, 0.0f32)
+                        } else {
+                            (0.0f32, 1.0f32)
+                        };
+                        encoder.set_blend_color(red, green, blue, 1.0);
+                        encoder.set_scissor_rect(ScissorRect {
+                            x: u64::from(x),
+                            y: u64::from(y),
+                            width: 1,
+                            height: u64::from(SIDE / 2),
+                        });
+                        draw(encoder.draw_primitives(PrimitiveType::Triangle, 6, 3, 1, 0));
+                        let counts = if force_dirty {
+                            [1usize, 2, 2, 3, 4, 5, 6, 7]
+                        } else {
+                            [1usize, 1, 1, 2, 3, 4, 4, 4]
+                        };
+                        assert_eq!(
+                            encoder.blend_commands, counts[x as usize],
+                            "{name}: ({x}, {y})"
+                        );
+                    }
+                    commands += encoder.blend_commands;
+                    encoder.end_encoding();
+                    pass.color_attachments[0].load_action = crate::LoadAction::Load;
+                }
+                run(name, &cb);
+                (commands, read(&color, 4))
+            };
+            let (before, reference) = render(true);
+            let (after, pixels) = render(false);
+            assert_eq!((before, after), (14usize, 8usize), "{name}: blend commands");
+            assert_eq!(
+                pixels, reference,
+                "{name}: RGBA bytes against forced emission"
+            );
+            let want = texels(|x, y| match x {
+                2 => WHITE,
+                _ if (x < 5) == (y < SIDE / 2) => GREEN,
+                _ => BLUE,
+            });
+            assert_eq!(pixels, want, "{name}: RGBA bytes");
+        });
+    }
+
+    #[cfg(all(feature = "experimental-gpu-tests", m2v_cpu_icd))]
+    #[test]
+    fn every_device_elides_bit_identical_vulkan_viewports() {
+        use metal2vulkan::metal::BlendFactor;
+
+        let library = examples().expect("the runtime examples fixture");
+        let plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        let mut tinted = plain.clone();
+        let attachment = tinted.color_attachments[0].as_mut().expect("color zero");
+        attachment.blending_enabled = true;
+        attachment.source_rgb_blend_factor = BlendFactor::BlendColor;
+        each_device("bit_identical_vulkan_viewports", |name, _, device| {
+            let plain = state(name, &device, &plain);
+            let tinted = state(name, &device, &tinted);
+            let mut buffers = Buffers::new(&device);
+            let (positions, colors) = vertices(&device, &mut buffers);
+            let queue = device.new_command_queue(2).expect("a queue");
+            let render = |reference: bool| {
+                let color = target(&device, PixelFormat::RGBA8Unorm, TextureUsage::RENDER_TARGET);
+                let cb = queue.command_buffer().expect("a command buffer");
+                let mut pass = pass(&color, None);
+                let mut commands = 0;
+                for y in [0, SIDE / 2] {
+                    let mut encoder = cb.render_command_encoder(&pass).expect("a render encoder");
+                    encoder.set_vertex_buffer(Some(&positions), 0, 0).unwrap();
+                    encoder.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
+                    let tint = if y == 0 { GREEN } else { BLUE };
+                    encoder.set_blend_color(tint[0], tint[1], tint[2], tint[3]);
+                    for (x, expected) in [1, 1, 2, 3, 4, 4, 5, 5].into_iter().enumerate() {
+                        let viewport = Viewport {
+                            origin_x: if x < 2 { 0.0 } else { -0.0 },
+                            origin_y: f64::from(y),
+                            width: f64::from(SIDE) + if x == 1 { 1e-9 } else { 0.0 },
+                            height: match x {
+                                6 => 0.0,
+                                7 => 1.0,
+                                _ => f64::from(SIDE / 2),
+                            },
+                            znear: 0.0,
+                            zfar: 1.0,
+                        };
+                        if x == 5 {
+                            // Change and restore the viewport before any draw observes it.
+                            encoder.set_viewport(Viewport { width: 2.0, ..viewport }).unwrap();
+                        }
+                        if x == 3 {
+                            encoder.set_viewports(&[viewport; 2]).unwrap();
+                        } else {
+                            encoder.set_viewport(viewport).unwrap();
+                        }
+                        if reference {
+                            encoder.forget_recorded_viewport();
+                        }
+                        let pipeline = if x % 2 == 0 { &plain } else { &tinted };
+                        encoder.set_render_pipeline_state(pipeline).unwrap();
+                        encoder.set_scissor_rect(ScissorRect {
+                            x: x as u64,
+                            y: u64::from(y),
+                            width: 1,
+                            height: u64::from(SIDE / 2),
+                        });
+                        encoder.draw_primitives(PrimitiveType::Triangle, 6, 3, 1, 0).unwrap();
+                        assert_eq!(
+                            encoder.clip_commands[0],
+                            if reference { x + 1 } else { expected },
+                            "{name}: column {x}, pass at row {y}"
+                        );
+                    }
+                    commands += encoder.clip_commands[0];
+                    encoder.end_encoding();
+                    pass.color_attachments[0].load_action = crate::LoadAction::Load;
+                }
+                run(name, &cb);
+                (commands, read(&color, 4))
+            };
+            let (before, reference) = render(true);
+            let (after, pixels) = render(false);
+            assert_eq!((before, after), (16, 10), "{name}: viewport commands");
+            assert_eq!(pixels, reference, "{name}: RGBA bytes against forced emission");
+            let expected = texels(|x, y| match x {
+                6 => BLACK,
+                7 if y % (SIDE / 2) != 0 => BLACK,
+                _ if x % 2 == 0 => WHITE,
+                _ if y < SIDE / 2 => GREEN,
+                _ => BLUE,
+            });
+            assert_eq!(pixels, expected, "{name}: RGBA bytes");
+        });
+    }
+
+    #[cfg(all(feature = "experimental-gpu-tests", m2v_cpu_icd))]
+    #[test]
+    fn every_device_reuses_viewport_and_scissor_across_render_passes() {
+        let library = examples().expect("the runtime examples fixture");
+        let d = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        each_device("clip_across_render_passes", |name, _, device| {
+            let pipeline = state(name, &device, &d);
+            let mut buffers = Buffers::new(&device);
+            let (positions, colors) = vertices(&device, &mut buffers);
+            let queue = device.new_command_queue(2).expect("a queue");
+            let render = |fresh: bool| {
+                let color = target(&device, PixelFormat::RGBA8Unorm, TextureUsage::RENDER_TARGET);
+                let mut pass = pass(&color, None);
+                let cb = queue.command_buffer().expect("a command buffer");
+                let event = device.new_event().expect("an event");
+                let mut total = [0; 2];
+                for (i, y) in [0u64, 0, 2, 2, 2, 4, 6, 6].into_iter().enumerate() {
+                    // At pass four both values match the preceding segment.
+                    if i > 0 && (fresh || i == 4) {
+                        cb.encode_signal_event(&event, i as u64).expect("a signal");
+                    }
+                    let mut encoder = cb.render_command_encoder(&pass).expect("a render encoder");
+                    encoder.set_render_pipeline_state(&pipeline).unwrap();
+                    encoder.set_vertex_buffer(Some(&positions), 0, 0).unwrap();
+                    encoder.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
+                    if (2..6).contains(&i) {
+                        encoder.set_viewport(Viewport {
+                            origin_x: 0.0,
+                            origin_y: 0.0,
+                            width: f64::from(SIDE / 2),
+                            height: f64::from(SIDE),
+                            znear: 0.0,
+                            zfar: 1.0,
+                        }).unwrap();
+                    }
+                    encoder.set_scissor_rect(ScissorRect {
+                        x: 0,
+                        y,
+                        width: u64::from(SIDE),
+                        height: 2,
+                    });
+                    let first = if i % 2 == 0 { 3 } else { 6 };
+                    encoder.draw_primitives(PrimitiveType::Triangle, first, 3, 1, 0).unwrap();
+                    let viewport = fresh || matches!(i, 0 | 2 | 4 | 6);
+                    let scissor = viewport || i == 5;
+                    assert_eq!(encoder.clip_commands, [usize::from(viewport), usize::from(scissor)],
+                        "{name}: pass {i}, fresh={fresh}");
+                    total[0] += encoder.clip_commands[0];
+                    total[1] += encoder.clip_commands[1];
+                    encoder.end_encoding();
+                    pass.color_attachments[0].load_action = crate::LoadAction::Load;
+                }
+                run(name, &cb);
+                (total, read(&color, 4))
+            };
+            let (before, reference) = render(true);
+            let (after, pixels) = render(false);
+            assert_eq!((before, after), ([8, 8], [4, 5]), "{name}: clip commands");
+            assert_eq!(pixels, reference, "{name}: RGBA against fresh segments");
+            let expected = texels(|x, y| match y {
+                2..=5 if x >= SIDE / 2 => BLACK,
+                2 | 3 => BLUE,
+                _ => WHITE,
+            });
+            assert_eq!(pixels, expected, "{name}: RGBA bytes");
+        });
+    }
+
+    /// Different Metal rectangles can cover the same pixels through viewport zero.
+    #[cfg(all(feature = "experimental-gpu-tests", m2v_cpu_icd))]
+    #[test]
+    fn every_device_elides_viewport_clipped_scissors() {
+        use metal2vulkan::metal::BlendFactor;
+
+        let library = examples().expect("the runtime examples fixture");
+        let plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        let mut tinted = plain.clone();
+        let attachment = tinted.color_attachments[0].as_mut().expect("color zero");
+        attachment.blending_enabled = true;
+        attachment.source_rgb_blend_factor = BlendFactor::BlendColor;
+        each_device("viewport_clipped_scissors", |name, _, device| {
+            let plain = state(name, &device, &plain);
+            let tinted = state(name, &device, &tinted);
+            let mut buffers = Buffers::new(&device);
+            let (positions, colors) = vertices(&device, &mut buffers);
+            let queue = device.new_command_queue(2).expect("a queue");
+            let viewport = Viewport {
+                origin_x: 0.0,
+                origin_y: 0.0,
+                width: f64::from(SIDE / 2),
+                height: f64::from(SIDE),
+                znear: 0.0,
+                zfar: 1.0,
+            };
+            let render = |reference: bool| {
+                let color = target(&device, PixelFormat::RGBA8Unorm, TextureUsage::RENDER_TARGET);
+                let cb = queue.command_buffer().expect("a command buffer");
+                let mut pass = pass(&color, None);
+                let mut commands = 0;
+                for y in [0, SIDE / 2] {
+                    let mut encoder = cb.render_command_encoder(&pass).expect("a render encoder");
+                    encoder.set_vertex_buffer(Some(&positions), 0, 0).unwrap();
+                    encoder.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
+                    for (i, x) in [0, 0, 2, 2, 2, 2, 3u64].into_iter().enumerate() {
+                        // The vertex shader always selects viewport zero. The two-viewport
+                        // reference emits every dirty scissor with identical coverage.
+                        if reference || i == 3 {
+                            encoder.set_viewports(&[viewport; 2]).unwrap();
+                        } else {
+                            encoder.set_viewport(viewport).unwrap();
+                        }
+                        let pipeline = if matches!(i, 1 | 3 | 6) { &tinted } else { &plain };
+                        encoder.set_render_pipeline_state(pipeline).unwrap();
+                        let tint = if (y == 0) == (i != 6) { GREEN } else { BLUE };
+                        encoder.set_blend_color(tint[0], tint[1], tint[2], tint[3]);
+                        encoder.set_scissor_rect(ScissorRect {
+                            x,
+                            y: u64::from(y),
+                            width: u64::from(SIDE) - (i % 2) as u64 - x,
+                            height: u64::from(SIDE / 2),
+                        });
+                        encoder.draw_primitives(PrimitiveType::Triangle, 6, 3, 1, 0).unwrap();
+                        let expected = if reference { i + 1 } else { [1, 1, 2, 3, 4, 4, 5][i] };
+                        assert_eq!(encoder.clip_commands[1], expected, "{name}: draw {i}, y={y}");
+                    }
+                    commands += encoder.clip_commands[1];
+                    encoder.end_encoding();
+                    pass.color_attachments[0].load_action = crate::LoadAction::Load;
+                }
+                run(name, &cb);
+                (commands, read(&color, 4))
+            };
+            let (before, reference) = render(true);
+            let (after, pixels) = render(false);
+            assert_eq!((before, after), (14, 10), "{name}: scissor commands");
+            assert_eq!(pixels, reference, "{name}: RGBA bytes against forced emission");
+            let expected = texels(|x, y| match x {
+                0 | 1 if y < SIDE / 2 => GREEN,
+                0 | 1 => BLUE,
+                2 => WHITE,
+                3 if y < SIDE / 2 => BLUE,
+                3 => GREEN,
+                _ => BLACK,
+            });
+            assert_eq!(pixels, expected, "{name}: RGBA bytes");
+        });
+    }
+
+    #[cfg(all(feature = "experimental-gpu-tests", m2v_cpu_icd))]
+    #[test]
+    fn every_device_reuses_depth_and_stencil_tests_across_render_passes() {
+        let library = examples().expect("the runtime examples fixture");
+        each_device("cross_pass_depth_tests", |name, _, device| {
+            let mut d = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+            d.depth_format = Some(PixelFormat::Depth32Float);
+            let depth_pipeline = state(name, &device, &d);
+            d.depth_format = None;
+            d.stencil_format = Some(PixelFormat::Stencil8);
+            let stencil_pipeline = state(name, &device, &d);
+            let mut buffers = Buffers::new(&device);
+            let (positions, colors) = vertices(&device, &mut buffers);
+            let queue = device.new_command_queue(2).expect("a queue");
+            let render = |fresh: bool| {
+                let attachment = |format| target(&device, format, TextureUsage::RENDER_TARGET);
+                let color = attachment(PixelFormat::RGBA8Unorm);
+                let depth = attachment(PixelFormat::Depth32Float);
+                let stencil = attachment(PixelFormat::Stencil8);
+                let cb = queue.command_buffer().expect("a command buffer");
+                let event = device.new_event().expect("an event");
+                let mut total = [0usize; 4];
+                for x in 0..SIDE {
+                    if x > 0 && (fresh || x == 5) {
+                        cb.encode_signal_event(&event, u64::from(x)).unwrap();
+                    }
+                    let mut pass = pass(&color, (x >= 4).then_some(&stencil));
+                    pass.color_attachments[0].store_action = crate::StoreAction::Store;
+                    if x > 0 {
+                        pass.color_attachments[0].load_action = crate::LoadAction::Load;
+                    }
+                    let mut desc = DepthStencilDescriptor::default();
+                    let pipeline = if x < 4 {
+                        pass.depth_attachment.texture = Some(depth.clone());
+                        pass.depth_attachment.load_action = crate::LoadAction::Clear;
+                        pass.depth_attachment.clear_depth = 1.0;
+                        desc.depth_compare_function = if x == 3 {
+                            CompareFunction::Never
+                        } else {
+                            CompareFunction::Less
+                        };
+                        desc.depth_write_enabled = x < 2;
+                        &depth_pipeline
+                    } else {
+                        pass.stencil_attachment.load_action = crate::LoadAction::Clear;
+                        if x < 6 {
+                            for face in [&mut desc.front_face_stencil, &mut desc.back_face_stencil] {
+                                face.stencil_compare_function = CompareFunction::Never;
+                            }
+                        }
+                        &stencil_pipeline
+                    };
+                    let tests = device.new_depth_stencil_state(&desc);
+                    let mut encoder = cb.render_command_encoder(&pass).expect("a render encoder");
+                    encoder.set_render_pipeline_state(pipeline).unwrap();
+                    encoder.set_depth_stencil_state(Some(&tests)).unwrap();
+                    encoder.set_vertex_buffer(Some(&positions), 0, 0).unwrap();
+                    encoder.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
+                    encoder.set_scissor_rect(ScissorRect {
+                        x: u64::from(x),
+                        y: 0,
+                        width: 1,
+                        height: u64::from(SIDE),
+                    });
+                    // Blue then white at equal depth. A successful Less write blocks white.
+                    for first in [3, 6] {
+                        encoder
+                            .draw_primitives(PrimitiveType::Triangle, first, 3, 1, 0)
+                            .unwrap();
+                    }
+                    let counts = encoder.depth_stencil_test_commands();
+                    let expected = match x {
+                        _ if fresh => [1; 4],
+                        0 | 5 => [1; 4],
+                        2 => [0, 1, 0, 0],
+                        3 => [0, 0, 1, 0],
+                        4 => [1, 0, 1, 1],
+                        6 => [0, 0, 0, 1],
+                        _ => [0; 4],
+                    };
+                    assert_eq!(counts, expected, "{name}: column {x}, fresh={fresh}");
+                    for (sum, count) in total.iter_mut().zip(counts) {
+                        *sum += count;
+                    }
+                    encoder.end_encoding();
+                }
+                run(name, &cb);
+                (total, read(&color, 4))
+            };
+            let (before, reference) = render(true);
+            let (after, pixels) = render(false);
+            assert_eq!((before, after), ([8; 4], [3, 3, 4, 4]), "{name}");
+            assert_eq!(pixels, reference, "{name}: RGBA against fresh segments");
+            let expected = texels(|x, _| match x {
+                0 | 1 => BLUE,
+                2 | 6 | 7 => WHITE,
+                _ => BLACK,
+            });
+            assert_eq!(pixels, expected, "{name}: RGBA bytes");
+        });
+    }
+
+    #[cfg(all(feature = "experimental-gpu-tests", m2v_cpu_icd))]
+    #[test]
+    fn every_device_reuses_stencil_across_render_passes() {
+        let library = examples().expect("the runtime examples fixture");
+        let mut d = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        d.stencil_format = Some(PixelFormat::Stencil8);
+        each_device("cross_pass_stencil", |name, _, device| {
+            let pipeline = state(name, &device, &d);
+            let mut buffers = Buffers::new(&device);
+            let (positions, colors) = vertices(&device, &mut buffers);
+            let queue = device.new_command_queue(2).expect("a queue");
+            let render = |fresh: bool| {
+                let color = target(
+                    &device,
+                    PixelFormat::RGBA8Unorm,
+                    TextureUsage::RENDER_TARGET,
+                );
+                let stencil = target(&device, PixelFormat::Stencil8, TextureUsage::RENDER_TARGET);
+                let mut pass = pass(&color, Some(&stencil));
+                pass.color_attachments[0].store_action = crate::StoreAction::Store;
+                pass.stencil_attachment.load_action = crate::LoadAction::Clear;
+                let cb = queue.command_buffer().expect("a command buffer");
+                let event = device.new_event().expect("an event");
+                let mut total = [0usize; 4];
+                for x in 0..SIDE {
+                    if x > 0 && (fresh || x == 4) {
+                        cb.encode_signal_event(&event, u64::from(x)).unwrap();
+                    }
+                    let mut desc = DepthStencilDescriptor::default();
+                    for face in [&mut desc.front_face_stencil, &mut desc.back_face_stencil] {
+                        face.stencil_compare_function = if x < 5 {
+                            CompareFunction::Equal
+                        } else {
+                            CompareFunction::Never
+                        };
+                        face.read_mask = u32::from(x < 3);
+                        face.write_mask = u32::from(x < 5);
+                    }
+                    let tests = device.new_depth_stencil_state(&desc);
+                    let mut encoder = cb.render_command_encoder(&pass).expect("a render encoder");
+                    encoder.set_render_pipeline_state(&pipeline).unwrap();
+                    encoder.set_depth_stencil_state(Some(&tests)).unwrap();
+                    encoder.set_stencil_reference_value(u32::from(x >= 2));
+                    encoder.set_vertex_buffer(Some(&positions), 0, 0).unwrap();
+                    encoder.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
+                    encoder.set_scissor_rect(ScissorRect {
+                        x: u64::from(x),
+                        y: 0,
+                        width: 1,
+                        height: u64::from(SIDE),
+                    });
+                    encoder
+                        .draw_primitives(PrimitiveType::Triangle, 6, 3, 1, 0)
+                        .unwrap();
+                    let [op, compare, write] = encoder.stencil_face_commands();
+                    let counts = [op, compare, write, encoder.reference_commands()];
+                    let expected = match x {
+                        _ if fresh => [1; 4],
+                        0 | 4 => [1; 4],
+                        2 => [0, 0, 0, 1],
+                        3 => [0, 1, 0, 0],
+                        5 => [1, 0, 1, 0],
+                        _ => [0; 4],
+                    };
+                    assert_eq!(counts, expected, "{name}: column {x}, fresh={fresh}");
+                    for (sum, count) in total.iter_mut().zip(counts) {
+                        *sum += count;
+                    }
+                    encoder.end_encoding();
+                    pass.color_attachments[0].load_action = crate::LoadAction::Load;
+                }
+                run(name, &cb);
+                (total, read(&color, 4))
+            };
+            let (before, reference) = render(true);
+            let (after, pixels) = render(false);
+            assert_eq!((before, after), ([8; 4], [3; 4]), "{name}: stencil commands");
+            assert_eq!(pixels, reference, "{name}: RGBA against fresh segments");
+            let expected = texels(|x, _| match x {
+                0 | 1 | 3 | 4 => WHITE,
+                _ => BLACK,
+            });
+            assert_eq!(pixels, expected, "{name}: RGBA bytes");
+        });
+    }
+
+    /// A color-masked draw writes stencil on front faces only. A white draw then tests
+    /// the low bit in even columns and compares with a zero mask in odd columns.
+    #[test]
+    fn every_device_combines_equal_stencil_faces() {
+        use metal2vulkan::metal::{ColorWriteMask, Winding};
+        let library = examples().expect("the runtime examples fixture");
+        let mut plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        plain.stencil_format = Some(PixelFormat::Stencil8);
+        let mut mark = plain.clone();
+        mark.color_attachments[0]
+            .as_mut()
+            .expect("color zero")
+            .write_mask = ColorWriteMask::NONE;
+        each_device("stencil_face_commands", |name, _, device| {
+            let plain = state(name, &device, &plain);
+            let mark = state(name, &device, &mark);
+            let mut writer = DepthStencilDescriptor::default();
+            for face in [
+                &mut writer.front_face_stencil,
+                &mut writer.back_face_stencil,
+            ] {
+                face.depth_stencil_pass_operation = StencilOperation::Replace;
+                face.read_mask = 255;
+                face.write_mask = 255;
+            }
+            writer.back_face_stencil.write_mask = 0;
+            let writer = device.new_depth_stencil_state(&writer);
+            let readers = [1, 0].map(|mask| {
+                let mut reader = DepthStencilDescriptor::default();
+                for face in [
+                    &mut reader.front_face_stencil,
+                    &mut reader.back_face_stencil,
+                ] {
+                    face.stencil_compare_function = CompareFunction::Equal;
+                    face.read_mask = mask;
+                    face.write_mask = 255;
+                }
+                device.new_depth_stencil_state(&reader)
+            });
+            let mut buffers = Buffers::new(&device);
+            let (positions, colors) = vertices(&device, &mut buffers);
+            let color = target(
+                &device,
+                PixelFormat::RGBA8Unorm,
+                TextureUsage::RENDER_TARGET,
+            );
+            let stencil = target(&device, PixelFormat::Stencil8, TextureUsage::RENDER_TARGET);
+            let queue = device.new_command_queue(4).expect("a queue");
+            let cb = queue.command_buffer().expect("a command buffer");
+            let mut pass = pass(&color, Some(&stencil));
+            pass.color_attachments[0].store_action = crate::StoreAction::Store;
+            let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
+
+            for (y, winding) in [
+                (0, Winding::CounterClockwise),
+                (SIDE / 2, Winding::Clockwise),
+            ] {
+                let mut encoder = cb.render_command_encoder(&pass).expect("a render encoder");
+                draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
+                draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
+                encoder.set_front_facing_winding(winding);
+                encoder.set_stencil_reference_value(1);
+                for x in 0..SIDE {
+                    encoder.set_scissor_rect(ScissorRect {
+                        x: u64::from(x),
+                        y: u64::from(y),
+                        width: 1,
+                        height: u64::from(SIDE / 2),
+                    });
+                    for (step, (pipeline, tests)) in
+                        [(&mark, &writer), (&plain, &readers[x as usize % 2])]
+                            .into_iter()
+                            .enumerate()
+                    {
+                        draw(encoder.set_render_pipeline_state(pipeline));
+                        draw(encoder.set_depth_stencil_state(Some(tests)));
+                        draw(encoder.draw_primitives(PrimitiveType::Triangle, 6, 3, 1, 0));
+                        let n = 2 * x as usize + step + 1;
+                        assert_eq!(
+                            encoder.stencil_face_commands(),
+                            [n, n, n + usize::from(y == 0)],
+                            "{name}: ({x}, {y}), step {step}"
+                        );
+                    }
+                }
+                encoder.end_encoding();
+                pass.color_attachments[0].load_action = crate::LoadAction::Load;
+            }
+            run(name, &cb);
+            let want = texels(|x, y| {
+                if y < SIDE / 2 || x % 2 == 1 {
+                    WHITE
+                } else {
+                    BLACK
+                }
+            });
+            assert_eq!(read(&color, 4), want, "{name}: RGBA bytes");
+        });
+    }
+
+    /// Draw both windings in each column. Only the front face can pass in the upper half,
+    /// only the back in the lower half. Each compares its reference against cleared stencil.
+    #[test]
+    fn every_device_records_only_changed_stencil_references() {
+        use metal2vulkan::metal::Winding;
+
+        let Some(library) = examples() else {
+            return;
+        };
+        let mut d = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        d.stencil_format = Some(PixelFormat::Stencil8);
+        each_device("stencil_references", |name, _, device| {
+            let state = state(name, &device, &d);
+            let mut buffers = Buffers::new(&device);
+            let (positions, colors) = vertices(&device, &mut buffers);
+            let color = target(
+                &device,
+                PixelFormat::RGBA8Unorm,
+                TextureUsage::RENDER_TARGET,
+            );
+            let stencil = target(&device, PixelFormat::Stencil8, TextureUsage::RENDER_TARGET);
+            let queue = device.new_command_queue(4).expect("a queue");
+            let cb = queue.command_buffer().expect("a command buffer");
+            let mut pass = pass(&color, Some(&stencil));
+            let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
+            for y in [0, SIDE / 2] {
+                let mut encoder = cb.render_command_encoder(&pass).expect("a render encoder");
+                draw(encoder.set_render_pipeline_state(&state));
+                draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
+                draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
+                let mut equal = DepthStencilDescriptor::default();
+                let (front, back) = if y == 0 {
+                    (CompareFunction::Equal, CompareFunction::Never)
+                } else {
+                    (CompareFunction::Never, CompareFunction::Equal)
+                };
+                equal.front_face_stencil.stencil_compare_function = front;
+                equal.back_face_stencil.stencil_compare_function = back;
+                let equal = device.new_depth_stencil_state(&equal);
+                draw(encoder.set_depth_stencil_state(Some(&equal)));
+                let columns = [
+                    (0, 0, 1),
+                    (0, 0, 1),
+                    (1, 1, 2),
+                    (1, 0, 3),
+                    (1, 2, 4),
+                    (0, 3, 6),
+                    (255, 255, 7),
+                    (300, 260, 7),
+                ];
+                for (x, (front, back, count)) in columns.into_iter().enumerate() {
+                    encoder.set_scissor_rect(ScissorRect {
+                        x: x as u64,
+                        y: u64::from(y),
+                        width: 1,
+                        height: u64::from(SIDE / 2),
+                    });
+                    encoder.set_stencil_front_back_reference_value(front, back);
+                    if x == 3 {
+                        draw(encoder.draw_primitives(PrimitiveType::Point, 0, 1, 1, 0));
+                    }
+                    for winding in [Winding::Clockwise, Winding::CounterClockwise] {
+                        encoder.set_front_facing_winding(winding);
+                        draw(encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
+                    }
+                    assert_eq!(encoder.reference_commands(), count, "{name}: ({x}, {y})");
+                }
+                encoder.end_encoding();
+                pass.color_attachments[0].load_action = crate::LoadAction::Load;
+            }
+            run(name, &cb);
+            let want = texels(|x, y| {
+                if x < 2 || (x == 5 && y < SIDE / 2) || (x == 3 && y >= SIDE / 2) {
+                    BLUE
+                } else {
+                    BLACK
+                }
+            });
+            assert_eq!(read(&color, 4), want, "{name}: RGBA bytes");
+        });
+    }
+
     /// A stencil state that replaces marks the top half; one that tests keeps a later draw there.
     #[test]
     fn every_device_marks_and_tests_the_stencil() {
@@ -1745,11 +3122,11 @@ pub(crate) mod on_device {
     /// changed state: the depth write and compare of two states alike but for them, and the bias.
     /// Printed per draw where the kernel offers the counter (Linux), and held to no bound: what a
     /// draw and a setter cost is the device's and the validation layer's. What holds on every
-    /// device: a state and bias set again unchanged after a draw leave the encoder nothing to
-    /// record at its next draw (no dynamic state marked since the draw), and set changed they
-    /// leave it the states that changed.
+    /// device: repeating both setters preserves the pending blend bit on an opaque pipeline.
+    /// Changing the depth state and bias adds exactly their two dirty bits.
     #[test]
     fn every_device_counts_a_depth_tested_draw_s_instructions() {
+        use crate::render_encoder::{BIAS, BLEND, DEPTH};
         use metal2vulkan_devtools::instructions::InstructionCounter;
         const DRAWS: u32 = 512;
         let Some(library) = examples() else {
@@ -1802,14 +3179,14 @@ pub(crate) mod on_device {
             encoder.set_depth_bias(0.0, 0.0, 0.0);
             assert_eq!(
                 encoder.unrecorded(),
-                0,
-                "{name}: a state and bias set again unchanged record nothing"
+                BLEND,
+                "{name}: only the opaque pipeline's blend constants remain pending"
             );
             draw(encoder.set_depth_stencil_state(Some(&states[1])));
             encoder.set_depth_bias(1.0, 0.0, 0.0);
-            assert_ne!(
+            assert_eq!(
                 encoder.unrecorded(),
-                0,
+                BLEND | DEPTH | BIAS,
                 "{name}: a state and bias set changed are recorded at the next draw"
             );
             draw(encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
@@ -2117,6 +3494,180 @@ pub(crate) mod on_device {
         });
     }
 
+    #[cfg(all(feature = "experimental-gpu-tests", m2v_cpu_icd))]
+    #[test]
+    fn unpublished_iosurface_sample_and_render_match_staging() {
+        check_unpublished_iosurface(64, 256);
+    }
+
+    #[cfg(all(feature = "experimental-gpu-tests", m2v_cpu_icd))]
+    #[test]
+    fn unpublished_iosurface_padded_rows_match_staging() {
+        check_unpublished_iosurface(1206, 4864);
+    }
+
+    #[cfg(all(feature = "experimental-gpu-tests", m2v_cpu_icd))]
+    fn check_unpublished_iosurface(width: u32, driver_pitch: u64) {
+        use crate::tests::import::on_device::{free, host_memory, releasing, wait_until};
+        use std::sync::atomic::Ordering;
+
+        let library = examples().expect("llvm-as for the lavapipe qualification");
+        let format = PixelFormat::RGBA8Unorm;
+        each_device("unpublished IOSurface", |name, _, device| {
+            let alignment = device.core().imports.host.as_ref().expect("host import").1;
+            let first = IndexClass::Texture.range().start;
+            device
+                .grant_indices(IndexClass::Texture, first, 1)
+                .expect("texture index");
+            device
+                .grant_indices(IndexClass::Sampler, CONSTEXPR, 1)
+                .expect("sampler index");
+            let sampled = device
+                .new_render_pipeline_state(
+                    &descriptor(&library, "sampled_fragment", format),
+                    |_| Ok(vec![CONSTEXPR]),
+                )
+                .expect("sample pipeline");
+            let colored = state(
+                name,
+                &device,
+                &descriptor(&library, "colored_fragment", format),
+            );
+            let mut buffers = Buffers::new(&device);
+            let (positions, colors) = vertices(&device, &mut buffers);
+            let queue = device.new_command_queue(4).expect("queue");
+            let output = target(&device, format, TextureUsage::RENDER_TARGET);
+            let mut d = TextureDescriptor::new(TextureType::Type2D, format, width, SIDE);
+            d.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
+            let expected = |x: u32, y: u32| [(x * 31) as u8, (y * 29) as u8, 137, 255];
+            let sampled_bytes: Vec<_> = (0..SIDE)
+                .flat_map(|y| (0..SIDE).flat_map(move |x| expected(x, y)))
+                .collect();
+            for direct in [true, false] {
+                let row = u64::from(width * 4);
+                let pitch = driver_pitch + if direct { 0 } else { 4 };
+                let len = (pitch * u64::from(SIDE)).next_multiple_of(alignment);
+                let (pointer, mapping) = host_memory(len, alignment);
+                let (release, released) = releasing();
+                // SAFETY: the test owns this mapping until the release callback.
+                let (block, _) = unsafe { device.import_host_memory(pointer, len, release) }
+                    .expect("host import");
+                let backing = device.new_buffer(block.id, 0, len, None).expect("buffer");
+                let before = device.counters().metrics();
+                // SAFETY: no other client or submission has accessed this allocation.
+                let plane =
+                    unsafe { backing.new_unpublished_surface_texture(&d, Some(first), pitch) }
+                        .expect("surface plane");
+                assert_eq!(
+                    plane.copied_over().is_none(),
+                    direct,
+                    "{name}: width {width}, requested pitch {pitch}"
+                );
+                if direct {
+                    use ash::vk;
+                    let color = vk::ImageSubresource {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        array_layer: 0,
+                    };
+                    // SAFETY: the direct plane is a live linear, single-level RGBA8 image.
+                    let layout = unsafe {
+                        device
+                            .core()
+                            .device
+                            .get_image_subresource_layout(plane.image(), color)
+                    };
+                    println!(
+                        "{name}: {width} x {SIDE} RGBA8 rowPitch {}",
+                        layout.row_pitch
+                    );
+                    assert_eq!((layout.offset, layout.row_pitch), (0, pitch));
+                    assert!(layout.size <= len);
+                }
+                let mut bytes = vec![0xa5; len as usize];
+                for y in 0..SIDE {
+                    for x in 0..width {
+                        let at = (u64::from(y) * pitch + u64::from(x * 4)) as usize;
+                        bytes[at..at + 4].copy_from_slice(&expected(x * SIDE / width, y));
+                    }
+                }
+                // SAFETY: construction completed the direct image's initial transition.
+                unsafe {
+                    pointer
+                        .as_ptr()
+                        .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len())
+                };
+                let cb = queue.command_buffer().expect("command buffer");
+                for (target, pipeline, start) in [(&output, &sampled, 3), (&plane, &colored, 0)] {
+                    let mut render = pass(target, None);
+                    render.color_attachments[0].store_action = crate::StoreAction::Store;
+                    let mut encoder = cb.render_command_encoder(&render).expect("render");
+                    encoder
+                        .set_render_pipeline_state(pipeline)
+                        .expect("pipeline");
+                    encoder
+                        .set_vertex_buffer(Some(&positions), 0, 0)
+                        .expect("positions");
+                    encoder
+                        .set_vertex_buffer(Some(&colors), 0, 1)
+                        .expect("colors");
+                    if start == 3 {
+                        encoder
+                            .set_fragment_texture(Some(&plane), 0)
+                            .expect("sampled plane");
+                    }
+                    encoder
+                        .draw_primitives(PrimitiveType::Triangle, start, 3, 1, 0)
+                        .expect("draw");
+                    encoder.end_encoding();
+                }
+                run(name, &cb);
+                let after = device.counters().metrics();
+                assert_eq!(
+                    after.fresh_host_textures - before.fresh_host_textures,
+                    u64::from(direct)
+                );
+                assert_eq!(
+                    after.unpublished_textures_staged - before.unpublished_textures_staged,
+                    u64::from(!direct)
+                );
+                assert_eq!(
+                    after.over_copies_imported_in - before.over_copies_imported_in,
+                    u64::from(!direct)
+                );
+                assert_eq!(
+                    after.over_copies_imported_out - before.over_copies_imported_out,
+                    u64::from(!direct)
+                );
+                let copied_bytes = row * u64::from(SIDE) * u64::from(!direct);
+                assert_eq!(
+                    after.over_copy_bytes_imported_in - before.over_copy_bytes_imported_in,
+                    copied_bytes
+                );
+                assert_eq!(
+                    after.over_copy_bytes_imported_out - before.over_copy_bytes_imported_out,
+                    copied_bytes
+                );
+                assert_eq!(read(&output, 4), sampled_bytes, "fragment sample");
+                for y in 0..SIDE {
+                    let at = (u64::from(y) * pitch) as usize;
+                    let pixel = rgba8(if y < SIDE / 2 { GREEN } else { BLACK });
+                    for texel in bytes[at..at + row as usize].chunks_exact_mut(4) {
+                        texel.copy_from_slice(&pixel);
+                    }
+                }
+                // SAFETY: the queue completed, and every mapped byte was initialized.
+                let result = unsafe { std::slice::from_raw_parts(pointer.as_ptr(), len as usize) };
+                assert_eq!(result, bytes, "rendered rows and untouched padding");
+                drop((cb, plane, backing, block));
+                wait_until(&device, "release host import", || {
+                    released.load(Ordering::SeqCst)
+                });
+                free(mapping);
+            }
+        });
+    }
+
     /// A fragment function that reads the texture `t`, which the boolean constant 0 gates, at
     /// (0, 0) on its one path, and returns the texel plus (0, 1, 0, 0).
     pub(crate) const ABSENT_READ: &str = r#"target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
@@ -2349,6 +3900,159 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
                 }
             }
             println!("{name}: attributes from a vertex buffer and from bytes");
+        });
+    }
+
+    /// Adjacent changes share a bind. Switching pipelines remaps the same three Vulkan
+    /// bindings to the other Metal slots, even without another buffer setter.
+    #[test]
+    fn every_device_batches_adjacent_vertex_bindings() {
+        use crate::buffer::BufferObject;
+
+        let bitcode = llvm_assemble_text(r#"target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v28-apple-macosx26.0.0"
+define <{ <4 x float>, <4 x float> }> @vertex(<4 x float> %pos, <4 x float> %mask, <4 x float> %rgb) {
+  %rgba = fadd <4 x float> %mask, %rgb
+  %v = insertvalue <{ <4 x float>, <4 x float> }> undef, <4 x float> %pos, 0
+  %out = insertvalue <{ <4 x float>, <4 x float> }> %v, <4 x float> %rgba, 1
+  ret <{ <4 x float>, <4 x float> }> %out
+}
+define <4 x float> @fragment(<4 x float> %rgba) {
+  ret <4 x float> %rgba
+}
+!air.vertex = !{!0}
+!air.fragment = !{!9}
+!air.version = !{!15}
+!air.language_version = !{!16}
+!0 = !{ptr @vertex, !1, !4}
+!1 = !{!2, !3}
+!2 = !{!"air.position", !"air.arg_type_name", !"float4", !"air.arg_name", !"position"}
+!3 = !{!"air.vertex_output", !"generated(4rgbaDv4_f)", !"air.arg_type_name", !"float4", !"air.arg_name", !"rgba"}
+!4 = !{!5, !6, !7}
+!5 = !{i32 0, !"air.vertex_input", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"pos"}
+!6 = !{i32 1, !"air.vertex_input", !"air.location_index", i32 1, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"mask"}
+!7 = !{i32 2, !"air.vertex_input", !"air.location_index", i32 2, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"rgb"}
+!9 = !{ptr @fragment, !10, !12}
+!10 = !{!11}
+!11 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4", !"air.arg_name", !"color"}
+!12 = !{!13}
+!13 = !{i32 0, !"air.fragment_input", !"generated(4rgbaDv4_f)", !"air.center", !"air.perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"rgba"}
+!15 = !{i32 2, i32 8, i32 0}
+!16 = !{!"Metal", i32 4, i32 0, i32 0}
+"#).expect("the three-attribute fixture");
+        let library = Library::from_air(&bitcode).expect("the library");
+        let function = |name| {
+            StageSource::Function(FunctionDescriptor::new(library.function(name).expect("the function")))
+        };
+        let descriptor = |base: u32| {
+            let mut d = RenderPipelineDescriptor::new(function("vertex"));
+            d.fragment = Some(function("fragment"));
+            d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
+            let mut vertex = VertexDescriptor::new();
+            for (a, slot) in [0u32, 4, 9].into_iter().enumerate() {
+                vertex.attributes.insert(
+                    a as u32,
+                    VertexAttributeDescriptor::new(VertexFormat::Float4, 0, base + slot),
+                );
+                vertex
+                    .layouts
+                    .insert(base + slot, VertexBufferLayoutDescriptor::new(Some(16)));
+            }
+            d.vertex_descriptor = Some(vertex);
+            d
+        };
+        each_device("adjacent_vertex_binds", |name, _, device| {
+            let pipelines = [0, 1].map(|slot| state(name, &device, &descriptor(slot)));
+            let xy = floats(&[
+                -1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0,
+            ]);
+            let top = floats(&[
+                -1.0, 0.0, 0.0, 1.0, 3.0, 0.0, 0.0, 1.0, -1.0, 4.0, 0.0, 1.0,
+            ]);
+            let rgb = |[r, g, b, _]: [f32; 4]| floats(&[r, g, b, 0.0]).repeat(3);
+            let mut a = Buffers::sized(&device, MemoryClass::Shared.block_len());
+            let mut b = Buffers::sized(&device, MemoryClass::Shared.block_len());
+            let xy_a = a.of(&device, &xy);
+            let xy_b = b.of(&device, &xy);
+            let colors_a = a.of(&device, &[rgb(GREEN), rgb(WHITE)].concat());
+            let colors_b = b.of(&device, &rgb(BLUE));
+            let alpha = floats(&[0.0, 0.0, 0.0, 1.0]).repeat(3);
+            let mask_a = a.of(&device, &alpha);
+            let mask_b = b.of(&device, &alpha);
+            let top_a = a.of(&device, &top);
+            let (one, at) = colors_a.device_range();
+            let (two, other_at) = colors_b.device_range();
+            assert_ne!(one, two);
+            assert_eq!(at, other_at);
+            let color = target(
+                &device,
+                PixelFormat::RGBA8Unorm,
+                TextureUsage::RENDER_TARGET,
+            );
+            let queue = device.new_command_queue(2).expect("a queue");
+            let mut pass = pass(&color, None);
+            let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
+            let cb = queue.command_buffer().expect("a command buffer");
+            for y in [0, SIDE / 2] {
+                let mut encoder = cb.render_command_encoder(&pass).expect("a render encoder");
+                for (slot, buffer) in [
+                    (0, &xy_a), (4, &mask_a), (9, &colors_a),
+                    (1, &xy_b), (5, &mask_b), (10, &colors_b),
+                ] {
+                    draw(encoder.set_vertex_buffer(Some(buffer), 0, slot));
+                }
+                for (x, count) in [1, 1, 2, 2, 3, 4, 6, 7].into_iter().enumerate() {
+                    let second = matches!(x, 2 | 3 | 7);
+                    draw(encoder.set_render_pipeline_state(&pipelines[usize::from(second)]));
+                    if x == 5 {
+                        draw(encoder.set_vertex_buffer_offset(48, 9));
+                        draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 0, 1, 0));
+                    } else if x == 6 {
+                        draw(encoder.set_vertex_buffer(Some(&top_a), 0, 0));
+                        draw(encoder.set_vertex_buffer_offset(0, 9));
+                    }
+                    encoder.set_scissor_rect(ScissorRect {
+                        x: x as u64,
+                        y: u64::from(y),
+                        width: 1,
+                        height: u64::from(SIDE / 2),
+                    });
+                    let viewport = Viewport {
+                        origin_x: 0.0,
+                        origin_y: 0.0,
+                        width: f64::from(SIDE),
+                        height: f64::from(if matches!(x, 4 | 7) { SIDE / 2 } else { SIDE }),
+                        znear: 0.0,
+                        zfar: 1.0,
+                    };
+                    // A count-only change at column 3, then a shorter viewport at 4.
+                    for repeat in [false, true] {
+                        if x == 3 {
+                            draw(encoder.set_viewports(&[viewport; 2]));
+                        } else if repeat {
+                            draw(encoder.set_viewports(&[viewport]));
+                        } else {
+                            draw(encoder.set_viewport(viewport));
+                        }
+                        draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+                        let viewport_count = [1, 1, 1, 2, 3, 4, 4, 5][x];
+                        assert_eq!(encoder.clip_commands, [viewport_count, x + 1], "{name}: ({x}, {y})");
+                    }
+                    let checks = [3, 3, 6, 6, 9, 12, 15, 18][x];
+                    assert_eq!(encoder.vertex_checks, checks, "{name}: ({x}, {y})");
+                    assert_eq!(encoder.vertex_binds, count, "{name}: ({x}, {y})");
+                }
+                encoder.end_encoding();
+                pass.color_attachments[0].load_action = crate::LoadAction::Load;
+            }
+            run(name, &cb);
+            let want = texels(|x, y| match x {
+                4 | 6 | 7 if y >= SIDE / 2 => BLACK,
+                2 | 3 | 7 => BLUE,
+                5 => WHITE,
+                _ => GREEN,
+            });
+            assert_eq!(read(&color, 4), want, "{name}: RGBA bytes");
         });
     }
 
@@ -3307,6 +5011,208 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
         });
     }
 
+    /// A draw that reads its pass's attachment through a texture, after a draw of the pass that
+    /// did not, ends the rendering and begins it again once (`Metrics::rendering_interrupts`):
+    /// through the feedback loop around the image's move, through a copy around the copy into its
+    /// shadow. The command buffer keeps the draw state across it, so the reading draw, of the
+    /// viewport, scissor, cull mode, winding, depth bias and index binding of the draw before it,
+    /// records none of them again: each count the first draw left stays. Every pixel is the first
+    /// draw's blue read plus the second's green.
+    #[test]
+    fn every_device_keeps_its_draw_state_across_an_ended_rendering() {
+        let Some(library) = examples() else {
+            return;
+        };
+        let plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        let own = descriptor(&library, "own_pixel_fragment", PixelFormat::RGBA8Unorm);
+        each_device("interrupt_state", |name, _, device| {
+            if !device.core().attachment_reads {
+                println!("{name}: no attachment reads");
+                return;
+            }
+            (device.grant_indices(IndexClass::Texture, 4096, 4))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let looped = device.core().feedback_loop;
+            let plain = state(name, &device, &plain);
+            let reading = state(name, &device, &own);
+            let mut buffers = Buffers::new(&device);
+            // One triangle over the whole target, blue for the plain draw and green, to add, for
+            // the reading one, drawn through one index binding.
+            let whole = [-1.0, -1.0, 3.0, -1.0, -1.0, 3.0];
+            let positions = buffers.of(&device, &floats(&whole));
+            let blue = buffers.of(&device, &floats(&[BLUE; 3].concat()));
+            let green = buffers.of(&device, &floats(&[[0.0, 1.0, 0.0, 0.0]; 3].concat()));
+            let indices = buffers.of(&device, &[0, 0, 1, 0, 2, 0, 0, 0]);
+            let indexed = IndexBuffer {
+                buffer: &indices,
+                offset: 0,
+                index_type: IndexType::UInt16,
+            };
+            let queue = device.new_command_queue(4).expect("a queue");
+            let color = readable(&device, PixelFormat::RGBA8Unorm, 1, 4096);
+            // The upload that moves the new target to its home layout, in a submission apart.
+            let upload = queue.command_buffer().expect("a command buffer");
+            (upload.record_for_test(&[], |_, _| {})).expect("a command buffer's commands");
+            run(name, &upload);
+            let counters = device.counters();
+            settled(&device);
+            let before = counters.metrics();
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut encoder = (command_buffer.render_command_encoder(&pass(&color, None)))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
+            let triangle = PrimitiveType::Triangle;
+            draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
+            draw(encoder.set_vertex_buffer(Some(&blue), 0, 1));
+            draw(encoder.set_fragment_texture(Some(&color), 0));
+            draw(encoder.set_render_pipeline_state(&plain));
+            draw(encoder.draw_indexed_primitives(triangle, 3, indexed, 1, 0, 0));
+            // The encoder's first draw records every state: one viewport and one scissor, the cull
+            // mode and the winding, the depth bias disabled (no factors), and the index binding.
+            let first = (
+                encoder.clip_commands,
+                encoder.facing_commands,
+                encoder.bias_commands,
+                encoder.index_binds,
+            );
+            assert_eq!(first, ([1, 1], [1, 1], [0, 1], 1), "{name}: the first draw's state");
+            // Metal orders the reading draw after the first by a memory barrier, which records
+            // nothing after draws that wrote no memory, before any move.
+            draw(encoder.memory_barrier());
+            draw(encoder.set_vertex_buffer(Some(&green), 0, 1));
+            draw(encoder.set_render_pipeline_state(&reading));
+            draw(encoder.draw_indexed_primitives(triangle, 3, indexed, 1, 0, 0));
+            let second = (
+                encoder.clip_commands,
+                encoder.facing_commands,
+                encoder.bias_commands,
+                encoder.index_binds,
+            );
+            assert_eq!(
+                second, first,
+                "{name}: the reading draw records no state again after the rendering ended"
+            );
+            encoder.end_encoding();
+            run(name, &command_buffer);
+            let after = counters.metrics();
+            assert_eq!(
+                after.rendering_interrupts - before.rendering_interrupts,
+                1,
+                "{name}: the rendering ended and began again once, loop {looped}"
+            );
+            let want = texels(|_, _| [0.0, 1.0, 1.0, 1.0]);
+            assert_eq!(
+                read(&color, 4),
+                want,
+                "{name}: every pixel blue read plus green"
+            );
+            println!(
+                "{name}: the draw state kept across an ended rendering, loop {looped}: \
+                 viewport and scissor {:?}, cull and winding {:?}, bias {:?}, index binds {}",
+                second.0, second.1, second.2, second.3
+            );
+        });
+    }
+
+    /// Through the feedback loop, a pass's first read of its attachment moves the image whole to
+    /// the feedback layout. An image with a storage view, at home in the general layout, which the
+    /// pass renders it in, has every level in one layout, and one image barrier moves both of its
+    /// levels; a shader-read image, at home shader-read-only and rendered in the attachment
+    /// layout, takes two, the rendered level's and the other's. Either way the level the pass does
+    /// not render keeps its texels through the move and back home, and every pixel of the
+    /// rendered one is the first draw's blue read plus the second's green.
+    #[test]
+    fn every_device_moves_an_image_its_pass_renders_at_home_to_the_loop_in_one_barrier() {
+        let Some(library) = examples() else {
+            return;
+        };
+        let plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        let own = descriptor(&library, "own_pixel_fragment", PixelFormat::RGBA8Unorm);
+        each_device("feedback_barriers", |name, _, device| {
+            if !device.core().feedback_loop {
+                println!("{name}: no feedback loop");
+                return;
+            }
+            (device.grant_indices(IndexClass::Texture, 4096, 4))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let plain = state(name, &device, &plain);
+            let reading = state(name, &device, &own);
+            let mut buffers = Buffers::new(&device);
+            // Two triangles over the whole target, blue and green, to add.
+            let whole = [-1.0, -1.0, 3.0, -1.0, -1.0, 3.0];
+            let positions = buffers.of(&device, &floats(&[whole; 2].concat()));
+            let colors: Vec<f32> = [BLUE, [0.0, 1.0, 0.0, 0.0]]
+                .iter()
+                .flat_map(|c| [*c; 3].concat())
+                .collect();
+            let colors = buffers.of(&device, &floats(&colors));
+            let queue = device.new_command_queue(4).expect("a queue");
+            // The second level's texels, each its own.
+            let side = SIDE / 2;
+            let kept: Vec<u8> = (0..side * side)
+                .flat_map(|at| [at as u8, 0x40, 0x80, 0xff])
+                .collect();
+            let (row, image) = (u64::from(side * 4), u64::from(side * side * 4));
+            let second = Region {
+                origin: [0; 3],
+                size: [side, side, 1],
+            };
+            let read_only = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
+            for (case, usage, index, images) in [
+                ("general", read_only | TextureUsage::SHADER_WRITE, 4096, 1),
+                ("shader-read", read_only, 4097, 2),
+            ] {
+                let mut d = TextureDescriptor::new(
+                    TextureType::Type2D,
+                    PixelFormat::RGBA8Unorm,
+                    SIDE,
+                    SIDE,
+                );
+                d.usage = usage;
+                d.storage_mode = StorageMode::Shared;
+                d.mipmap_level_count = 2;
+                let color = (device.new_texture(&d, Some(index)))
+                    .unwrap_or_else(|error| panic!("{name} {case}: {error}"));
+                let bytes = crate::HostBytes::from(&kept[..]);
+                (color.replace_region(second, 1, 0, bytes, row, image))
+                    .unwrap_or_else(|error| panic!("{name} {case}: {error}"));
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                let mut encoder = (command_buffer.render_command_encoder(&pass(&color, None)))
+                    .unwrap_or_else(|error| panic!("{name} {case}: {error}"));
+                let draw = |result: Result<(), Error>| {
+                    result.unwrap_or_else(|e| panic!("{name} {case}: {e}"))
+                };
+                draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
+                draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
+                draw(encoder.set_fragment_texture(Some(&color), 0));
+                draw(encoder.set_render_pipeline_state(&plain));
+                draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+                draw(encoder.memory_barrier());
+                draw(encoder.set_render_pipeline_state(&reading));
+                draw(encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
+                assert_eq!(
+                    encoder.feedback_images, images,
+                    "{name} {case}: the move's image barriers"
+                );
+                encoder.end_encoding();
+                run(name, &command_buffer);
+                let want = texels(|_, _| [0.0, 1.0, 1.0, 1.0]);
+                assert_eq!(
+                    read(&color, 4),
+                    want,
+                    "{name} {case}: the rendered level, blue read plus green"
+                );
+                let mut bytes = vec![0; kept.len()];
+                (color.get_bytes(&mut bytes, row, image, second, 1, 0)).expect("get_bytes");
+                assert_eq!(
+                    bytes, kept,
+                    "{name} {case}: the other level, kept through the move and back"
+                );
+                println!("{name} {case}: the move to the loop in {images} image barriers");
+            }
+        });
+    }
+
     /// Where device creation enabled the attachment feedback loop, every render pipeline takes the
     /// loop's colour flag, `VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT`: that of a
     /// fragment function that reads no texture as much as that of one that reads its pass's
@@ -3872,6 +5778,182 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
             );
             assert_eq!(read(&color, 4), texels(|_, _| BLUE), "{name}: the texels");
             println!("{name}: the visibility result buffer kept and its bytes as they were");
+        });
+    }
+
+    /// Direct and indirect draws share an index binding. Change just its offset, its type,
+    /// then its buffer. Each column exposes the indices fetched by that draw.
+    #[test]
+    fn every_device_binds_only_changed_indices_within_an_encoder() {
+        use crate::buffer::BufferObject;
+
+        let Some(library) = examples() else {
+            return;
+        };
+        let d = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        each_device("index_binds", |name, _, device| {
+            let state = state(name, &device, &d);
+            // Each block fills a Shared allocation, so both start at byte zero
+            // in different Vulkan buffers.
+            let block_len = MemoryClass::Shared.block_len();
+            let mut buffers = Buffers::sized(&device, block_len);
+            let mut other = Buffers::sized(&device, block_len);
+            // At byte 0, three u16 indices draw blue. At byte 8, u16 reads [0, 0, 1]
+            // (degenerate) and u32 reads [0, 1, 2] (the upper half in green).
+            let first = [3, 0, 4, 0, 5, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0];
+            let a = buffers.of(&device, &first);
+            let b = other.of(&device, &[0, 0, 6, 7, 8].map(u32::to_le_bytes).concat());
+            let args = buffers.of(&device, &[3, 1, 0, 0, 0].map(u32::to_le_bytes).concat());
+            let (positions, colors) = vertices(&device, &mut buffers);
+            let color = target(
+                &device,
+                PixelFormat::RGBA8Unorm,
+                TextureUsage::RENDER_TARGET,
+            );
+            let queue = device.new_command_queue(4).expect("a queue");
+            let cb = queue.command_buffer().expect("a command buffer");
+            let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
+            let triangle = PrimitiveType::Triangle;
+            let blue = IndexBuffer {
+                buffer: &a,
+                offset: 0,
+                index_type: IndexType::UInt16,
+            };
+            let empty = IndexBuffer { offset: 8, ..blue };
+            let green = IndexBuffer {
+                index_type: IndexType::UInt32,
+                ..empty
+            };
+            let white = IndexBuffer {
+                buffer: &b,
+                ..green
+            };
+            let (green_handle, green_base) = green.buffer.device_range();
+            let (white_handle, white_base) = white.buffer.device_range();
+            assert_ne!(green_handle, white_handle, "{name}: index buffer handles");
+            assert_eq!(
+                green_base + green.offset,
+                white_base + white.offset,
+                "{name}: resolved index offsets"
+            );
+            let mut pass = pass(&color, None);
+            for y in [0, SIDE / 2] {
+                let mut encoder = cb.render_command_encoder(&pass).expect("a render encoder");
+                draw(encoder.set_render_pipeline_state(&state));
+                draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
+                draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
+                let columns = [blue, blue, empty, green, white, white, blue, blue];
+                for (x, indices) in columns.into_iter().enumerate() {
+                    encoder.set_scissor_rect(ScissorRect {
+                        x: x as u64,
+                        y: u64::from(y),
+                        width: 1,
+                        height: u64::from(SIDE / 2),
+                    });
+                    if x == 1 {
+                        // A hidden point switches pipelines between the two indexed triangles.
+                        draw(encoder.draw_primitives(PrimitiveType::Point, 0, 1, 1, 0));
+                    }
+                    if x.is_multiple_of(2) {
+                        draw(encoder.draw_indexed_primitives(triangle, 3, indices, 1, 0, 0));
+                    } else {
+                        draw(encoder.draw_indexed_primitives_indirect(triangle, indices, &args, 0));
+                    }
+                }
+                assert_eq!(
+                    encoder.index_binds,
+                    if y == 0 { 5 } else { 4 },
+                    "{name}: eight indexed draws at y={y}"
+                );
+                encoder.end_encoding();
+                pass.color_attachments[0].load_action = crate::LoadAction::Load;
+            }
+            run(name, &cb);
+            let want = texels(|x, y| match x {
+                3 if y < SIDE / 2 => GREEN,
+                2 | 3 => BLACK,
+                4 | 5 => WHITE,
+                _ => BLUE,
+            });
+            assert_eq!(read(&color, 4), want, "{name}: the RGBA bytes");
+        });
+    }
+
+    #[cfg(all(feature = "experimental-gpu-tests", m2v_cpu_icd))]
+    #[test]
+    fn every_device_reuses_index_bindings_across_render_passes() {
+        use metal2vulkan::metal::BlendFactor;
+
+        let library = examples().expect("the runtime examples fixture");
+        let plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        let mut tinted = plain.clone();
+        let attachment = tinted.color_attachments[0].as_mut().expect("color zero");
+        attachment.blending_enabled = true;
+        attachment.source_rgb_blend_factor = BlendFactor::BlendColor;
+        each_device("index_bindings_across_passes", |name, _, device| {
+            let plain = state(name, &device, &plain);
+            let tinted = state(name, &device, &tinted);
+            let mut buffers = Buffers::new(&device);
+            let (positions, colors) = vertices(&device, &mut buffers);
+            let indices = buffers.of(&device, &[6, 0, 7, 0, 8, 0, 3, 0, 4, 0, 5, 0]);
+            let queue = device.new_command_queue(2).expect("a queue");
+            let render = |rows_per_segment: u32| {
+                let color = target(
+                    &device,
+                    PixelFormat::RGBA8Unorm,
+                    TextureUsage::RENDER_TARGET,
+                );
+                let mut pass = pass(&color, None);
+                let mut binds = 0;
+                let cb = queue.command_buffer().expect("a command buffer");
+                let event = device.new_event().expect("an event");
+                for y in 0..SIDE {
+                    if y > 0 && y.is_multiple_of(rows_per_segment) {
+                        cb.encode_signal_event(&event, u64::from(y)).expect("a signal");
+                    }
+                    let mut encoder = cb.render_command_encoder(&pass).expect("a render encoder");
+                    encoder.set_vertex_buffer(Some(&positions), 0, 0).unwrap();
+                    encoder.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
+                    encoder.set_blend_color(0.0, 0.0, 1.0, 1.0);
+                    let index = IndexBuffer {
+                        buffer: &indices,
+                        offset: if (2..6).contains(&y) { 6 } else { 0 },
+                        index_type: IndexType::UInt16,
+                    };
+                    for (half, pipeline) in [&plain, &tinted].into_iter().enumerate() {
+                        encoder.set_render_pipeline_state(pipeline).unwrap();
+                        encoder.set_scissor_rect(ScissorRect {
+                            x: half as u64 * u64::from(SIDE / 2),
+                            y: u64::from(y),
+                            width: u64::from(SIDE / 2),
+                            height: 1,
+                        });
+                        encoder
+                            .draw_indexed_primitives(PrimitiveType::Triangle, 3, index, 1, 0, 0)
+                            .unwrap();
+                    }
+                    let expected = usize::from(y.is_multiple_of(rows_per_segment) || matches!(y, 2 | 6));
+                    assert_eq!(encoder.index_binds, expected, "{name}: row {y}");
+                    binds += encoder.index_binds;
+                    encoder.end_encoding();
+                    pass.color_attachments[0].load_action = crate::LoadAction::Load;
+                }
+                run(name, &cb);
+                (binds, read(&color, 4))
+            };
+            // A fresh Vulkan command buffer per row forces the reference bind.
+            let (before, reference) = render(1);
+            let (after, pixels) = render(4);
+            assert_eq!((before, after), (8, 4), "{name}: index buffer binds");
+            assert_eq!(pixels, reference, "{name}: RGBA against fresh bindings");
+            let expected = texels(|x, y| {
+                if x < SIDE / 2 && !(2..6).contains(&y) {
+                    WHITE
+                } else {
+                    BLUE
+                }
+            });
+            assert_eq!(pixels, expected, "{name}: RGBA bytes");
         });
     }
 

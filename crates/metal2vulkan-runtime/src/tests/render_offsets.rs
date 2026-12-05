@@ -48,6 +48,17 @@ fn indexes_offset_uses_by_stage_and_slot() {
     assert_eq!(offset, 32);
 }
 
+#[test]
+fn stable_vertex_bindings_skip_the_recording_lookup() {
+    let mut facts = super::Facts::default();
+    facts.vertex.push((0, ash::vk::Buffer::null(), 16));
+    let mut checks = 0;
+    for _ in 0..100 {
+        checks += facts.vertex_to_check().len();
+    }
+    assert_eq!(checks, 1);
+}
+
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use super::super::{fill_push, RenderCommandEncoder};
@@ -81,7 +92,7 @@ mod on_device {
         let mut full = Vec::new();
         fill_push(
             (&mut full, &mut [Vec::new(), Vec::new()]),
-            (&encoder.tables, encoder.facts.nil, 0),
+            (encoder.tables(), encoder.facts.nil, 0),
             [encoder.alpha_test, encoder.viewport_count as u32],
             (&encoder.moved, &encoder.shadow_slots, &encoder.pass),
             state,
@@ -117,6 +128,65 @@ mod on_device {
         encoder.dispatch_threadgroups([1, 1, 1], [1, 1, 1])?;
         encoder.end_encoding();
         Ok(())
+    }
+
+    #[test]
+    fn a_shorter_draw_reuses_the_recorded_push_prefix() {
+        use crate::tests::draw::on_device::{read, texels, vertices, BLUE};
+
+        let library = examples().expect("llvm-as for the rendering fixture");
+        crate::tests::command::on_device::each_device("draw_push_prefix", |name, _, device| {
+            let format = PixelFormat::RGBA8Unorm;
+            let pipeline = state(
+                name,
+                &device,
+                &descriptor(&library, "colored_fragment", format),
+            );
+            let mut buffers = Buffers::new(&device);
+            let (positions, colors) = vertices(&device, &mut buffers);
+            let color = target(&device, format, TextureUsage::RENDER_TARGET);
+            let queue = device.new_command_queue(4).expect("a queue");
+            let commands = queue.command_buffer().expect("a command buffer");
+            let counters = device.counters();
+            let before = counters.metrics();
+            let mut encoder = commands
+                .render_command_encoder(&pass(&color, None))
+                .expect("a pass");
+            encoder
+                .set_render_pipeline_state(&pipeline)
+                .expect("the pipeline");
+            encoder
+                .set_vertex_buffer(Some(&positions), 0, 0)
+                .expect("positions");
+            encoder
+                .set_vertex_buffer(Some(&colors), 0, 1)
+                .expect("colors");
+            draw(&mut encoder, 3).expect("green triangle");
+
+            // Record a real longer push with the same shader inputs and one unused word.
+            let mut longer = encoder.push.clone();
+            assert!(!longer.is_empty());
+            longer.extend_from_slice(&[0xab; 4]);
+            assert!(longer.len() <= device.translator().profile().push_window() as usize);
+            let command = encoder.command;
+            // SAFETY: the encoder is recording, and the prefix plus its extra word fits
+            // the common pipeline layout's push range.
+            unsafe {
+                encoder
+                    .building()
+                    .push_draw(device.core(), command, &longer)
+            };
+            encoder
+                .draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0)
+                .expect("blue triangle");
+            assert_eq!(encoder.building().last_draw_push, None);
+            encoder.end_encoding();
+            let after = counters.metrics();
+            assert_eq!(after.pushes - before.pushes, 2);
+            assert_eq!(after.pushes_held - before.pushes_held, 1);
+            run(name, &commands);
+            assert_eq!(read(&color, 4), texels(|_, _| BLUE), "{name}");
+        });
     }
 
     #[test]

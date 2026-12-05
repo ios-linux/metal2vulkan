@@ -46,6 +46,42 @@ pub(crate) unsafe fn timestamps(
     read.ok().map(|()| (values[0], values[1]))
 }
 
+/// Reads a contiguous run of `records.len()` 64-bit timestamp queries starting at `first` in
+/// `pool` with `WITH_AVAILABILITY` (and without `WAIT` or `PARTIAL`). Each entry in `records`
+/// receives `[timestamp, availability]`; availability words are zeroed before the call. Returns
+/// `true` when `vkGetQueryPoolResults` returns `VK_SUCCESS` or `VK_NOT_READY` (so each pair's
+/// availability words are valid to inspect), and `false` on any hard Vulkan error.
+///
+/// Bound: as [`timestamps`], values decide only their own command buffer's `GPUStartTime` /
+/// `GPUEndTime`, and a missing query never suppresses a neighboring command buffer's available
+/// pair.
+///
+/// # Safety
+///
+/// `pool` is a timestamp pool of `device` with queries `first .. first + records.len()`, none of
+/// which are reset by another thread while this reads.
+pub(crate) unsafe fn timestamps_batch(
+    device: &ash::Device,
+    pool: vk::QueryPool,
+    first: u32,
+    records: &mut [[u64; 2]],
+) -> bool {
+    for slot in records.iter_mut() {
+        *slot = [0, 0];
+    }
+    // SAFETY: by the caller; each `[u64; 2]` holds one 64-bit query result plus its 64-bit
+    // availability word (stride 16 bytes), matching `TYPE_64 | WITH_AVAILABILITY`.
+    let read = unsafe {
+        device.get_query_pool_results(
+            pool,
+            first,
+            records,
+            vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WITH_AVAILABILITY,
+        )
+    };
+    matches!(read, Ok(()) | Err(vk::Result::NOT_READY))
+}
+
 /// Copies `runs` (each an offset in `bytes`, one in `staging`, and a length) from a staging buffer
 /// the GPU copied a texture's bytes into, for `Texture::get_bytes`.
 ///

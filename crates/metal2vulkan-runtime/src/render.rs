@@ -303,7 +303,7 @@ pub(crate) struct Draws {
     pub(crate) stencil_bit: Option<u32>,
 }
 
-/// The state Vulkan 1.3 lets a draw set, which every render `VkPipeline` takes as dynamic.
+/// The state Vulkan 1.3 lets a draw set, which render pipelines can take as dynamic.
 const DYNAMIC: [vk::DynamicState; 17] = [
     vk::DynamicState::VIEWPORT_WITH_COUNT,
     vk::DynamicState::SCISSOR_WITH_COUNT,
@@ -576,6 +576,8 @@ struct Fixed {
     /// every sample or the fragment function applies it itself.
     sample_mask: Option<u32>,
     blends: Vec<vk::PipelineColorBlendAttachmentState>,
+    /// Whether an enabled attachment uses a constant blend factor.
+    uses_blend_constants: bool,
     /// The logic operation the translator states (private render state), the device's own
     /// (`logicOp`, which the floor requires); `None` with the operation off, or copy or no-op,
     /// which the attachments' states already draw.
@@ -1203,7 +1205,7 @@ impl Fixed {
         let factor =
             |factor: metal2vulkan::vk::BlendFactor| vk::BlendFactor::from_raw(factor.as_raw());
         let op = |op: metal2vulkan::vk::BlendOp| vk::BlendOp::from_raw(op.as_raw());
-        let blends = (g.color_blend_attachments().into_iter())
+        let blends: Vec<_> = (g.color_blend_attachments().into_iter())
             .map(|(mask, blend)| {
                 let state = vk::PipelineColorBlendAttachmentState::default()
                     .color_write_mask(vk::ColorComponentFlags::from_raw(mask.as_raw()));
@@ -1220,6 +1222,25 @@ impl Fixed {
                 }
             })
             .collect();
+        let uses_blend_constants = blends.iter().any(|attachment| {
+            attachment.blend_enable == vk::TRUE
+                && [
+                    attachment.src_color_blend_factor,
+                    attachment.dst_color_blend_factor,
+                    attachment.src_alpha_blend_factor,
+                    attachment.dst_alpha_blend_factor,
+                ]
+                .iter()
+                .any(|&factor| {
+                    matches!(
+                        factor,
+                        vk::BlendFactor::CONSTANT_COLOR
+                            | vk::BlendFactor::ONE_MINUS_CONSTANT_COLOR
+                            | vk::BlendFactor::CONSTANT_ALPHA
+                            | vk::BlendFactor::ONE_MINUS_CONSTANT_ALPHA
+                    )
+                })
+        });
         let colors = (g.color_attachments.iter())
             .map(|attachment| {
                 attachment
@@ -1245,6 +1266,7 @@ impl Fixed {
             alpha_to_one: g.alpha_to_one,
             sample_mask: g.sample_mask,
             blends,
+            uses_blend_constants,
             logic_op: (g.logic_op).map(|op| vk::LogicOp::from_raw(op.as_raw())),
             colors,
             depth: format(g.depth_format),
@@ -1521,6 +1543,11 @@ impl RenderCompiled {
         self.rasterizes_points
     }
 
+    /// Whether the pipeline takes its blend constants from the encoder.
+    pub(crate) fn uses_blend_constants(&self) -> bool {
+        self.fixed.uses_blend_constants
+    }
+
     /// Whether the content's `VkPipeline`s discard every primitive (Metal's rasterization
     /// disabled): a dynamic state each bind sets.
     pub(crate) fn discards(&self) -> bool {
@@ -1737,6 +1764,9 @@ impl RenderCompiled {
         // the pipeline, its attachment formats and the dynamic depth, stencil and blend state above
         // with them, which every draw records and its pass renders into.
         let states: Vec<vk::DynamicState> = (DYNAMIC.iter().copied())
+            .filter(|&state| {
+                state != vk::DynamicState::BLEND_CONSTANTS || fixed.uses_blend_constants
+            })
             .chain(
                 fixed
                     .discard

@@ -153,10 +153,11 @@ fn draws_push_only_words_between_the_first_and_last_change() {
     assert_eq!(pushed.draw_range(&push), Some(4..16));
     assert_eq!(pushed.draw_range(&push), None);
 
-    assert_eq!(pushed.draw_range(&push[..16]), Some(0..16));
-    assert_eq!(pushed.draw_range(&push), Some(0..20));
+    assert_eq!(pushed.draw_range(&push[..16]), None);
+    assert_eq!(pushed.draw_range(&push), None);
     assert!(pushed.needed(&[1; 8]));
-    assert_eq!(pushed.draw_range(&push), Some(0..20));
+    assert_eq!(pushed.draw_range(&push), Some(0..8));
+    assert_eq!(pushed.draw_range(&[0; 24]), Some(0..24));
 }
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
@@ -4585,7 +4586,7 @@ pub(crate) mod on_device {
     /// it does nothing.
     #[test]
     fn teardown_child() {
-        let Ok(shape) = std::env::var(TEARDOWN_CHILD) else {
+        let Ok(shape) = crate::tests::environment::value(TEARDOWN_CHILD) else {
             return;
         };
         let instance = crate::tests::validation::bare(&[]);
@@ -4624,7 +4625,7 @@ pub(crate) mod on_device {
     /// default).
     #[test]
     fn every_device_ends_its_teardown_before_the_process_exits() {
-        let runs: usize = std::env::var("M2V_TEARDOWN_RUNS")
+        let runs: usize = crate::tests::environment::value("M2V_TEARDOWN_RUNS")
             .ok()
             .and_then(|runs| runs.parse().ok())
             .unwrap_or(16);

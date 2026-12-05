@@ -68,7 +68,7 @@ pub const TIME_DOMAINS: [vk::TimeDomainKHR; 2] =
 /// and `VK_EXT_extended_dynamic_state`, with its `extendedDynamicState` feature where the device
 /// reports it, for no state of its own: every render pipeline's dynamic state is Vulkan 1.3's,
 /// and RADV of Mesa 26.3.1 makes the cache of the fragment epilogs such state needs only on a
-/// device that enables this feature or a few others ([`DYNAMIC_STATE_EPILOGS`]).
+/// device that enables this feature or a few others (`DYNAMIC_STATE_EPILOGS`).
 pub const OPTIONAL_EXTENSIONS: &[&CStr] = &[
     ash::khr::shader_maximal_reconvergence::NAME,
     ash::khr::shader_subgroup_uniform_control_flow::NAME,
@@ -442,7 +442,7 @@ pub struct Features {
     /// enabled only where the device lists it ([`OPTIONAL_EXTENSIONS`]).
     pub pipeline_robustness: vk::PhysicalDevicePipelineRobustnessFeaturesEXT<'static>,
     /// `VkPhysicalDeviceExtendedDynamicStateFeaturesEXT`, of `VK_EXT_extended_dynamic_state`:
-    /// read and enabled only where the device lists it ([`DYNAMIC_STATE_EPILOGS`]).
+    /// read and enabled only where the device lists it (`DYNAMIC_STATE_EPILOGS`).
     pub extended_dynamic_state: vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT<'static>,
 }
 
