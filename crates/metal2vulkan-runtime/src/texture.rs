@@ -1476,6 +1476,42 @@ impl Device {
         Ok(answer)
     }
 
+    /// Probe the row pitch and minimum backing size for an unpublished packed host surface.
+    /// The actual import and image binding still validate the chosen memory type and layout.
+    pub fn unpublished_surface_layout(&self, d: &TextureDescriptor) -> Option<(u64, u64)> {
+        let core = self.core();
+        let (_, alignment) = core.imports.host.as_ref()?;
+        if core.closed() || d.storage_mode != StorageMode::Shared {
+            return None;
+        }
+        let (shape, mut plan, _) = self.prepare(d).ok()?;
+        over_texel(d, &plan).ok()?;
+        // The memory type affects binding only. Plan selection needs the import handle.
+        let host = Laid::FreshHost(0);
+        linear_over_plan(core, d, &shape, &mut plan, host, false).ok()?;
+        let mut formats = plan.format_list();
+        let mut external = vk::ExternalMemoryImageCreateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
+        let info = image_info(d, &shape, &plan, &mut formats)
+            .tiling(vk::ImageTiling::LINEAR)
+            .usage(plan.linear_usage())
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .push_next(&mut external);
+        // SAFETY: the external image query accepted this linear color image. It is
+        // exclusively owned here and destroyed before returning, without binding memory.
+        let (layout, req) = unsafe {
+            let image = core.device.create_image(&info, None).ok()?;
+            let color = vk::ImageSubresource::default().aspect_mask(vk::ImageAspectFlags::COLOR);
+            let layout = core.device.get_image_subresource_layout(image, color);
+            let req = core.device.get_image_memory_requirements(image);
+            core.device.destroy_image(image, None);
+            (layout, req)
+        };
+        let rows = layout.row_pitch.checked_mul(u64::from(d.height))?;
+        let size = req.size.max(layout.size).max(rows).checked_next_multiple_of(*alignment)?;
+        (layout.offset == 0).then_some((layout.row_pitch, size))
+    }
+
     /// For the device tests: the memory alignment of the device's linear image of `d`, `None`
     /// where it makes none.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -2540,6 +2576,17 @@ fn check_over(
         (None, Some(own)) => return Ok(Err(memory_cause(own))),
     };
     let spilled = copy.is_none() && block.memory.spilled();
+    Ok(linear_over_plan(core, d, shape, plan, laid, spilled))
+}
+
+fn linear_over_plan(
+    core: &Core,
+    d: &TextureDescriptor,
+    shape: &Shape,
+    plan: &mut Plan,
+    laid: Laid,
+    spilled: bool,
+) -> Result<Laid, OverCause> {
     let fits = |max: Option<vk::Extent3D>| {
         max.is_some_and(|max| d.width <= max.width && d.height <= max.height)
     };
@@ -2606,7 +2653,7 @@ fn check_over(
         plan.linear_loop = true;
         plan.linear_loop = fits(linear_extent(core, shape, plan, laid.handle()));
     }
-    Ok(if spilled {
+    if spilled {
         Err(OverCause::Spilled)
     } else if !extent {
         // A dma-buf's linear image is asked of its external query for the handle.
@@ -2618,7 +2665,7 @@ fn check_over(
         Err(OverCause::LinearFeatures)
     } else {
         Ok(laid)
-    })
+    }
 }
 
 /// Why a texture over a buffer in `own`'s memory, which no in-place image takes
@@ -5258,6 +5305,12 @@ impl Texture {
     /// ID written into bytes.
     pub fn gpu_resource_id(&self) -> ResourceId {
         TextureObject::gpu_resource_id(self)
+    }
+
+    /// Whether the host reads the GPU's writes to this texture directly in place over a Shared
+    /// buffer with no staging copy.
+    pub fn host_reads(&self) -> bool {
+        TextureObject::host_reads(self)
     }
 
     /// `textureType`, `pixelFormat`, `width` and the rest, as made. A view's `usage` is its base

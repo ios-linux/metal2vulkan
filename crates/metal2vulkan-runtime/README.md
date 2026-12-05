@@ -1388,7 +1388,9 @@ exported block, an exported surface in either form, and a Direct3D 11 import.
 - A broker allocating a fresh IOSurface can call
   `Buffer::new_unpublished_surface_texture` before exposing the allocation. A coherent host
   import covering the whole allocation can back a single-plane linear image in place when the requested
-  row pitch matches the driver. The call waits for the first transition to GENERAL. The caller then initializes the pages,
+  row pitch matches the driver. When choosing the pitch, query `Device::unpublished_surface_layout`
+  with the intended descriptor for the pitch and backing size. After allocation, `Texture::host_reads`
+  reports whether the root actually shares the host buffer in place. The call waits for the first transition to GENERAL. The caller then initializes the pages,
   retains the image, and serializes CPU access with GPU completion. Compare the device's
   `fresh_host_textures` and `unpublished_textures_staged` creation counts with its
   `over_copies_imported_in` and `over_copies_imported_out` transfer counts.
