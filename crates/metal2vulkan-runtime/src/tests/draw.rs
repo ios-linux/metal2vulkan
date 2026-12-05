@@ -3888,6 +3888,90 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
         });
     }
 
+    /// Direct and indirect draws share an index binding. Change just its offset, its type,
+    /// then its buffer. Each column exposes the indices fetched by that draw.
+    #[test]
+    fn every_device_binds_only_changed_indices_within_an_encoder() {
+        let Some(library) = examples() else {
+            return;
+        };
+        let d = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        each_device("index_binds", |name, _, device| {
+            let state = state(name, &device, &d);
+            let mut buffers = Buffers::new(&device);
+            let mut other = Buffers::new(&device);
+            // At byte 0, three u16 indices draw blue. At byte 8, u16 reads [0, 0, 1]
+            // (degenerate) and u32 reads [0, 1, 2] (the upper half in green).
+            let first = [3, 0, 4, 0, 5, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0];
+            let a = buffers.of(&device, &first);
+            let b = other.of(&device, &[0, 0, 6, 7, 8].map(u32::to_le_bytes).concat());
+            let args = buffers.of(&device, &[3, 1, 0, 0, 0].map(u32::to_le_bytes).concat());
+            let (positions, colors) = vertices(&device, &mut buffers);
+            let color = target(
+                &device,
+                PixelFormat::RGBA8Unorm,
+                TextureUsage::RENDER_TARGET,
+            );
+            let queue = device.new_command_queue(4).expect("a queue");
+            let cb = queue.command_buffer().expect("a command buffer");
+            let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
+            let triangle = PrimitiveType::Triangle;
+            let blue = IndexBuffer {
+                buffer: &a,
+                offset: 0,
+                index_type: IndexType::UInt16,
+            };
+            let empty = IndexBuffer { offset: 8, ..blue };
+            let green = IndexBuffer {
+                index_type: IndexType::UInt32,
+                ..empty
+            };
+            let white = IndexBuffer {
+                buffer: &b,
+                ..green
+            };
+            let mut pass = pass(&color, None);
+            for y in [0, SIDE / 2] {
+                let mut encoder = cb.render_command_encoder(&pass).expect("a render encoder");
+                draw(encoder.set_render_pipeline_state(&state));
+                draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
+                draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
+                let columns = [blue, blue, empty, green, white, white, blue, blue];
+                for (x, indices) in columns.into_iter().enumerate() {
+                    encoder.set_scissor_rect(ScissorRect {
+                        x: x as u64,
+                        y: u64::from(y),
+                        width: 1,
+                        height: u64::from(SIDE / 2),
+                    });
+                    if x == 1 {
+                        // A hidden point switches pipelines between the two indexed triangles.
+                        draw(encoder.draw_primitives(PrimitiveType::Point, 0, 1, 1, 0));
+                    }
+                    if x.is_multiple_of(2) {
+                        draw(encoder.draw_indexed_primitives(triangle, 3, indices, 1, 0, 0));
+                    } else {
+                        draw(encoder.draw_indexed_primitives_indirect(triangle, indices, &args, 0));
+                    }
+                }
+                assert_eq!(
+                    encoder.index_binds, 5,
+                    "{name}: eight indexed draws at y={y}"
+                );
+                encoder.end_encoding();
+                pass.color_attachments[0].load_action = crate::LoadAction::Load;
+            }
+            run(name, &cb);
+            let want = texels(|x, y| match x {
+                3 if y < SIDE / 2 => GREEN,
+                2 | 3 => BLACK,
+                4 | 5 => WHITE,
+                _ => BLUE,
+            });
+            assert_eq!(read(&color, 4), want, "{name}: the RGBA bytes");
+        });
+    }
+
     /// An indexed draw's index buffer and an indexed indirect draw's, each the one holder of a
     /// Shared block of its own, both dropped once encoded and before the commit: the command
     /// buffer keeps each, and so its block, until it retires, as Metal's command buffer retains

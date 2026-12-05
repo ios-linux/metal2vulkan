@@ -806,6 +806,11 @@ pub struct RenderCommandEncoder {
     /// Viewport and scissor commands emitted by this encoder, for the on-device draw test.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) clip_commands: [usize; 2],
+    /// The Vulkan index binding recorded in this rendering, if known.
+    index_binding: Option<(vk::Buffer, u64, vk::IndexType)>,
+    /// Index buffer bind commands emitted by this encoder.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) index_binds: usize,
     /// The topology and primitive restart the last draw set.
     topology: Option<(vk::PrimitiveTopology, bool)>,
     /// The pass's visibility result buffer and its `visibilityResultType`.
@@ -909,6 +914,9 @@ impl CommandBuffer {
                     dirty: ALL,
                     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
                     clip_commands: [0; 2],
+                    index_binding: None,
+                    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                    index_binds: 0,
                     topology: None,
                     visibility,
                     results: Results::default(),
@@ -3087,6 +3095,17 @@ impl RenderCommandEncoder {
                     device.cmd_bind_vertex_buffers(command, binding, &[buffer], &[offset]);
                 }
             }
+            let binding = index.map(|(_, buffer, offset, ty)| (buffer, offset, ty));
+            if let Some((buffer, offset, ty)) =
+                binding.filter(|&key| self.index_binding != Some(key))
+            {
+                device.cmd_bind_index_buffer(command, buffer, offset, ty);
+                self.index_binding = binding;
+                #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                {
+                    self.index_binds += 1;
+                }
+            }
             building.push_draw(core, command, &self.push);
             // A draw by bits: each of its draws after its tests, its reference and, past the
             // first, whose bit is the one the push bytes hold, its bit.
@@ -3114,9 +3133,8 @@ impl RenderCommandEncoder {
                             base_vertex,
                             ..
                         },
-                        Some((_, buffer, offset, ty)),
+                        Some(_),
                     ) => {
-                        device.cmd_bind_index_buffer(command, buffer, offset, ty);
                         device.cmd_draw_indexed(
                             command,
                             index_count,
@@ -3161,8 +3179,7 @@ impl RenderCommandEncoder {
                         let (reached, at) = arguments.device_range();
                         let stride = indirect_bytes(index.is_some()) as u32;
                         match index {
-                            Some((_, buffer, index_offset, ty)) => {
-                                device.cmd_bind_index_buffer(command, buffer, index_offset, ty);
+                            Some(_) => {
                                 device.cmd_draw_indexed_indirect(
                                     command,
                                     reached,
@@ -3235,12 +3252,12 @@ impl RenderCommandEncoder {
             }
         }
         // An execution holds its records, layout and region until the command buffer retires,
-        // and leaves the push bytes undefined (and the index buffer, which every indexed draw
-        // binds again).
+        // and leaves the push bytes and index binding undefined.
         if let (Call::Commands { buffer, .. }, Some((_, executed, _))) = (call, execution) {
             building.keep_block(buffer.records());
             building.keep_executed(executed);
             building.pushes_lost();
+            self.index_binding = None;
         }
         // After a draw by bits, the push bytes keep every fragment again, and the next draw
         // records the encoder's tests and reference where they differ from the last draw's.
@@ -3973,6 +3990,7 @@ impl RenderCommandEncoder {
         // into while the encoder holds it.
         unsafe { core.device.cmd_end_rendering(self.command) };
         building.count(Metric::RenderingInterrupts);
+        self.index_binding = None;
         let recorded = record(building, core);
         // SAFETY: the command buffer records outside any rendering and keeps each attachment's
         // texture until it retires; each attachment stays in the layout the pass renders it in,
