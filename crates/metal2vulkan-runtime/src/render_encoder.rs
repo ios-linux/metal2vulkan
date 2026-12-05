@@ -3324,8 +3324,10 @@ impl RenderCommandEncoder {
             building.index_binding = None;
             building.single_viewport = None;
             building.single_scissor = None;
+            building.cull_mode = None;
+            building.front_face = None;
             self.references.last = None;
-            self.dirty |= VIEWPORT | SCISSOR | REFERENCE;
+            self.dirty |= VIEWPORT | SCISSOR | CULL | FRONT | REFERENCE;
         }
         // After a draw by bits, the push bytes keep every fragment again, and the next draw
         // records the encoder's tests and reference where they differ from the last draw's.
@@ -3964,10 +3966,14 @@ impl RenderCommandEncoder {
                     CullMode::Front => vk::CullModeFlags::FRONT,
                     CullMode::Back => vk::CullModeFlags::BACK,
                 };
-                device.cmd_set_cull_mode(command, mode);
-                #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-                {
-                    self.facing_commands[0] += 1;
+                let building = self.building.as_mut().expect("an open render encoder");
+                if building.cull_mode != Some(mode) {
+                    device.cmd_set_cull_mode(command, mode);
+                    building.cull_mode = Some(mode);
+                    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                    {
+                        self.facing_commands[0] += 1;
+                    }
                 }
             }
             if dirty & FRONT != 0 {
@@ -3975,10 +3981,14 @@ impl RenderCommandEncoder {
                     Winding::Clockwise => vk::FrontFace::CLOCKWISE,
                     Winding::CounterClockwise => vk::FrontFace::COUNTER_CLOCKWISE,
                 };
-                device.cmd_set_front_face(command, face);
-                #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-                {
-                    self.facing_commands[1] += 1;
+                let building = self.building.as_mut().expect("an open render encoder");
+                if building.front_face != Some(face) {
+                    device.cmd_set_front_face(command, face);
+                    building.front_face = Some(face);
+                    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                    {
+                        self.facing_commands[1] += 1;
+                    }
                 }
             }
             // Of the tests, the fields that differ from the ones last recorded; every field
@@ -4116,8 +4126,10 @@ impl RenderCommandEncoder {
         building.index_binding = None;
         building.single_viewport = None;
         building.single_scissor = None;
+        building.cull_mode = None;
+        building.front_face = None;
         self.references.last = None;
-        self.dirty |= VIEWPORT | SCISSOR | REFERENCE;
+        self.dirty |= VIEWPORT | SCISSOR | CULL | FRONT | REFERENCE;
         let recorded = record(building, core);
         // SAFETY: the command buffer records outside any rendering and keeps each attachment's
         // texture until it retires; each attachment stays in the layout the pass renders it in,

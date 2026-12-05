@@ -1549,7 +1549,8 @@ pub(crate) mod on_device {
                     });
                     draw(encoder.draw_primitives(PrimitiveType::Triangle, 6, 3, 1, 0));
                     let culls = [1, 2, 2, 2, 2, 3, 3, 3][x as usize];
-                    let faces = [1, 1, 1, 2, 2, 2, 2, 3][x as usize];
+                    // Both rows start and finish clockwise in the same segment.
+                    let faces = [1, 1, 1, 2, 2, 2, 2, 3][x as usize] - usize::from(y != 0);
                     assert_eq!(encoder.facing_commands, [culls, faces], "{name}: ({x}, {y})");
                 }
                 encoder.end_encoding();
@@ -1562,6 +1563,82 @@ pub(crate) mod on_device {
                 _ => WHITE,
             });
             assert_eq!(read(&color, 4), want, "{name}: RGBA bytes");
+        });
+    }
+
+    #[cfg(all(feature = "experimental-gpu-tests", m2v_cpu_icd))]
+    #[test]
+    fn every_device_reuses_triangle_facing_across_render_passes() {
+        use metal2vulkan::metal::Winding;
+
+        let library = examples().expect("the runtime examples fixture");
+        let d = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        each_device("facing_across_render_passes", |name, _, device| {
+            let pipeline = state(name, &device, &d);
+            let mut buffers = Buffers::new(&device);
+            let (positions, colors) = vertices(&device, &mut buffers);
+            let queue = device.new_command_queue(2).expect("a queue");
+            let render = |fresh: bool| {
+                let color = target(
+                    &device,
+                    PixelFormat::RGBA8Unorm,
+                    TextureUsage::RENDER_TARGET,
+                );
+                let mut pass = pass(&color, None);
+                let cb = queue.command_buffer().expect("a command buffer");
+                let event = device.new_event().expect("an event");
+                let mut total = [0; 2];
+                for x in 0..SIDE {
+                    // Column four repeats both values across a mandatory segment boundary.
+                    if x > 0 && (fresh || x == 4) {
+                        cb.encode_signal_event(&event, u64::from(x)).unwrap();
+                    }
+                    let mut encoder = cb.render_command_encoder(&pass).expect("a render encoder");
+                    encoder.set_render_pipeline_state(&pipeline).unwrap();
+                    encoder.set_vertex_buffer(Some(&positions), 0, 0).unwrap();
+                    encoder.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
+                    encoder.set_cull_mode(match x {
+                        0..=4 => CullMode::Back,
+                        5 | 6 => CullMode::Front,
+                        _ => CullMode::None,
+                    });
+                    encoder.set_front_facing_winding(if (2..=5).contains(&x) {
+                        Winding::CounterClockwise
+                    } else {
+                        Winding::Clockwise
+                    });
+                    encoder.set_scissor_rect(ScissorRect {
+                        x: u64::from(x),
+                        y: 0,
+                        width: 1,
+                        height: u64::from(SIDE),
+                    });
+                    encoder
+                        .draw_primitives(PrimitiveType::Triangle, 6, 3, 1, 0)
+                        .unwrap();
+                    let counts = encoder.facing_commands;
+                    assert_eq!(
+                        counts,
+                        [
+                            usize::from(fresh || matches!(x, 0 | 4 | 5 | 7)),
+                            usize::from(fresh || matches!(x, 0 | 2 | 4 | 6)),
+                        ],
+                        "{name}: column {x}, fresh={fresh}"
+                    );
+                    total[0] += counts[0];
+                    total[1] += counts[1];
+                    encoder.end_encoding();
+                    pass.color_attachments[0].load_action = crate::LoadAction::Load;
+                }
+                run(name, &cb);
+                (total, read(&color, 4))
+            };
+            let (before, reference) = render(true);
+            let (after, pixels) = render(false);
+            assert_eq!((before, after), ([8, 8], [4, 4]), "{name}: facing commands");
+            assert_eq!(pixels, reference, "{name}: RGBA against fresh segments");
+            let expected = texels(|x, _| if matches!(x, 0 | 1 | 5) { BLACK } else { WHITE });
+            assert_eq!(pixels, expected, "{name}: RGBA bytes");
         });
     }
 
