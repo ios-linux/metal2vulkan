@@ -531,6 +531,19 @@ impl Retiree {
         }
     }
 
+    /// Whether this retiree has an eligible timestamp pair (`CommandBufferInner::stamp_pair`).
+    fn stamp_pair(&self) -> Option<times::Pair> {
+        match &self.item {
+            Item::Command {
+                cb,
+                error: None,
+                written: 2,
+                ..
+            } => cb.stamp_pair(),
+            _ => None,
+        }
+    }
+
     /// A completed command buffer's two timestamps, where it recorded both: the read does not
     /// wait (`readback::timestamps`), so a pair a cancelled submission never wrote reads as none.
     fn stamps(&self, core: &Core) -> Option<(u64, u64)> {
@@ -791,9 +804,24 @@ pub(crate) fn run(core: Arc<Core>) {
             let read = times::host_time();
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             done.enter(format!("reading {} retirees' timestamps", retire.len()));
-            let stamps: Vec<Option<(u64, u64)>> =
-                retire.iter().map(|retiree| retiree.stamps(&core)).collect();
+            let mut pairs_attempted = 0_u64;
+            let stamps: Vec<Option<(u64, u64)>> = retire
+                .iter()
+                .map(|retiree| {
+                    if retiree.stamp_pair().is_some() {
+                        pairs_attempted += 1;
+                    }
+                    retiree.stamps(&core)
+                })
+                .collect();
             let stamped = times::host_time();
+            if pairs_attempted > 0 {
+                core.counters.stamp_read_round(
+                    pairs_attempted,
+                    pairs_attempted,
+                    stamped.saturating_sub(read),
+                );
+            }
             let mut calibrated = stamped;
             if stamps.iter().any(Option::is_some)
                 && calibration.is_none_or(|last| {

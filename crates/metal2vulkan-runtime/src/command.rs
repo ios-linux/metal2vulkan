@@ -1988,6 +1988,11 @@ impl CbInner {
         lock(&self.state).ended = Some(error);
     }
 
+    /// Its timestamp pair, where it took one, for completion-thread readback.
+    pub(crate) fn stamp_pair(&self) -> Option<times::Pair> {
+        lock(&self.state).stamps
+    }
+
     /// Its start and end timestamps, once its submission signalled having recorded both: none
     /// where it took no pair, or where its pair reads as not available ([`Pair::times`]).
     pub(crate) fn stamps(&self, core: &Core) -> Option<(u64, u64)> {

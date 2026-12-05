@@ -85,7 +85,7 @@ fn each_cause_counts_in_its_own_pair_alone() {
         let counters = Counters::new();
         let before = counters.metrics();
         let bytes = 64 * (at as u64 + 1);
-        counters.over_copied(bytes, false, None, kind(cause, 16));
+        counters.over_copied(bytes, false, true, None, kind(cause, 16));
         let after = counters.metrics();
         for (other, pair) in moved(&before, &after) {
             let expected = match other == cause {
@@ -113,7 +113,7 @@ fn each_memory_class_counts_its_copies_bytes_alone() {
         (None, 256),
     ] {
         let counters = Counters::new();
-        counters.over_copied(bytes, false, class, kind(OverCause::Pitch, 16));
+        counters.over_copied(bytes, false, true, class, kind(OverCause::Pitch, 16));
         let after = counters.metrics();
         let of = |c| match class == Some(c) {
             true => bytes,
@@ -137,23 +137,45 @@ fn the_counters_name_each_copied_kind_once_up_to_their_bound() {
     let kinds: Vec<OverCopyKind> = (0..OVER_COPY_KINDS as u32 + 3)
         .map(|at| kind(CAUSES[at as usize % CAUSES.len()], 1 + at))
         .collect();
-    counters.over_copied(64, false, None, kinds[0]);
-    counters.over_copied(64, true, None, kinds[1]);
-    counters.over_copied(64, false, None, kinds[0]);
+    counters.over_copied(64, false, true, None, kinds[0]);
+    counters.over_copied(64, true, true, None, kinds[1]);
+    counters.over_copied(64, false, false, None, kinds[0]);
     assert_eq!(counters.over_copy_kinds(0), kinds[..2]);
     assert_eq!(counters.over_copy_kinds(1), kinds[1..2]);
     assert!(counters.over_copy_kinds(2).is_empty());
     assert!(counters.over_copy_kinds(3).is_empty());
     for &kind in &kinds {
-        counters.over_copied(64, false, None, kind);
+        counters.over_copied(64, false, true, None, kind);
     }
     assert_eq!(counters.over_copy_kinds(0), kinds[..OVER_COPY_KINDS]);
     assert_eq!(counters.metrics().over_copies_unkept_kind, 3);
-    counters.over_copied(64, false, None, kinds[OVER_COPY_KINDS]);
-    counters.over_copied(64, false, None, kinds[OVER_COPY_KINDS - 1]);
+    counters.over_copied(64, false, true, None, kinds[OVER_COPY_KINDS]);
+    counters.over_copied(64, false, false, None, kinds[OVER_COPY_KINDS - 1]);
     let m = counters.metrics();
     assert_eq!(m.over_copies_unkept_kind, 4);
     assert_eq!(m.over_copies, kinds.len() as u64 + 5);
+}
+
+#[test]
+fn imported_copy_counters_split_directions_and_preserve_totals() {
+    let counters = Counters::new();
+    let k = kind(OverCause::HostMemory, 16);
+    counters.over_copied(1024, true, true, Some(MemoryClass::Shared), k);
+    counters.over_copied(2048, true, true, Some(MemoryClass::Shared), k);
+    counters.over_copied(4096, true, false, Some(MemoryClass::Shared), k);
+    counters.over_copied(512, false, true, Some(MemoryClass::Shared), k);
+    let m = counters.metrics();
+    assert_eq!(m.over_copies_imported_in, 2);
+    assert_eq!(m.over_copy_bytes_imported_in, 3072);
+    assert_eq!(m.over_copies_imported_out, 1);
+    assert_eq!(m.over_copy_bytes_imported_out, 4096);
+    assert_eq!(m.over_copies_imported, m.over_copies_imported_in + m.over_copies_imported_out);
+    assert_eq!(
+        m.over_copy_bytes_imported,
+        m.over_copy_bytes_imported_in + m.over_copy_bytes_imported_out
+    );
+    assert_eq!(m.over_copies, 4);
+    assert_eq!(m.over_copy_bytes, 7680);
 }
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]

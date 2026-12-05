@@ -867,8 +867,11 @@ struct Atomics {
     commit_lock_wait_max_nanos: AtomicU64,
     over_copies: AtomicU64,
     over_copy_bytes: AtomicU64,
-    over_copies_imported: AtomicU64,
-    over_copy_bytes_imported: AtomicU64,
+    over_copies_imported_in: AtomicU64,
+    over_copy_bytes_imported_in: AtomicU64,
+    over_copies_imported_out: AtomicU64,
+    over_copy_bytes_imported_out: AtomicU64,
+    over_copy_in_elided: AtomicU64,
     over_copy_bytes_private: AtomicU64,
     over_copy_bytes_shared: AtomicU64,
     /// Each [`OverCause`]'s over-copies, at its index: their count and bytes.
@@ -900,6 +903,9 @@ struct Atomics {
     untimed_command_buffers: AtomicU64,
     sampler_element_writes: AtomicU64,
     stamps_not_available: AtomicU64,
+    stamp_query_calls: AtomicU64,
+    stamp_pairs_attempted: AtomicU64,
+    stamp_read_round_nanos: AtomicU64,
     runtime_command_buffers: AtomicU64,
     runtime_command_buffer_gpu_nanos: AtomicU64,
     waits_behind_counter: AtomicU64,
@@ -1603,6 +1609,7 @@ impl Counters {
         &self,
         bytes: u64,
         imported: bool,
+        into: bool,
         class: Option<MemoryClass>,
         kind: OverCopyKind,
     ) {
@@ -1611,8 +1618,12 @@ impl Counters {
         a.over_copy_bytes.fetch_add(bytes, Relaxed);
         a.bytes_copied.fetch_add(bytes, Relaxed);
         if imported {
-            a.over_copies_imported.fetch_add(1, Relaxed);
-            a.over_copy_bytes_imported.fetch_add(bytes, Relaxed);
+            let (count, copy_bytes) = match into {
+                true => (&a.over_copies_imported_in, &a.over_copy_bytes_imported_in),
+                false => (&a.over_copies_imported_out, &a.over_copy_bytes_imported_out),
+            };
+            count.fetch_add(1, Relaxed);
+            copy_bytes.fetch_add(bytes, Relaxed);
         }
         if let Some(class) = class {
             let class_bytes = match class {
@@ -1933,9 +1944,34 @@ impl Counters {
         }
     }
 
+    /// Records a leading imported buffer-to-image copy elided by a full-subresource clear.
+    #[allow(dead_code)]
+    pub(crate) fn over_copy_in_elided(&self) {
+        self.atomics.over_copy_in_elided.fetch_add(1, Relaxed);
+    }
+
+    /// Records one completion-thread timestamp-read round: Vulkan query calls issued, eligible
+    /// pairs attempted, and wall-clock nanoseconds spent reading timestamps in the round.
+    pub(crate) fn stamp_read_round(&self, query_calls: u64, pairs_attempted: u64, nanos: u64) {
+        let a = &self.atomics;
+        if query_calls > 0 {
+            a.stamp_query_calls.fetch_add(query_calls, Relaxed);
+        }
+        if pairs_attempted > 0 {
+            a.stamp_pairs_attempted.fetch_add(pairs_attempted, Relaxed);
+        }
+        if nanos > 0 {
+            a.stamp_read_round_nanos.fetch_add(nanos, Relaxed);
+        }
+    }
+
     /// No Metal counterpart: the cumulative counts since the device was made.
     pub fn metrics(&self) -> Metrics {
         let a = &self.atomics;
+        let over_copies_imported_in = a.over_copies_imported_in.load(Relaxed);
+        let over_copy_bytes_imported_in = a.over_copy_bytes_imported_in.load(Relaxed);
+        let over_copies_imported_out = a.over_copies_imported_out.load(Relaxed);
+        let over_copy_bytes_imported_out = a.over_copy_bytes_imported_out.load(Relaxed);
         let site = |site: Site| {
             let [count, bytes, longest, ahead, ahead_bytes] = &a.sites[site as usize];
             let record =
@@ -2162,8 +2198,14 @@ impl Counters {
             commit_lock_wait_max_nanos: a.commit_lock_wait_max_nanos.load(Relaxed),
             over_copies: a.over_copies.load(Relaxed),
             over_copy_bytes: a.over_copy_bytes.load(Relaxed),
-            over_copies_imported: a.over_copies_imported.load(Relaxed),
-            over_copy_bytes_imported: a.over_copy_bytes_imported.load(Relaxed),
+            over_copies_imported: over_copies_imported_in.wrapping_add(over_copies_imported_out),
+            over_copy_bytes_imported: over_copy_bytes_imported_in
+                .wrapping_add(over_copy_bytes_imported_out),
+            over_copies_imported_in,
+            over_copy_bytes_imported_in,
+            over_copies_imported_out,
+            over_copy_bytes_imported_out,
+            over_copy_in_elided: a.over_copy_in_elided.load(Relaxed),
             over_copy_bytes_private: a.over_copy_bytes_private.load(Relaxed),
             over_copy_bytes_shared: a.over_copy_bytes_shared.load(Relaxed),
             over_copies_host_memory: over(OverCause::HostMemory)[0],
@@ -2215,6 +2257,9 @@ impl Counters {
             untimed_command_buffers: a.untimed_command_buffers.load(Relaxed),
             sampler_element_writes: a.sampler_element_writes.load(Relaxed),
             stamps_not_available: a.stamps_not_available.load(Relaxed),
+            stamp_query_calls: a.stamp_query_calls.load(Relaxed),
+            stamp_pairs_attempted: a.stamp_pairs_attempted.load(Relaxed),
+            stamp_read_round_nanos: a.stamp_read_round_nanos.load(Relaxed),
             runtime_command_buffers: a.runtime_command_buffers.load(Relaxed),
             runtime_command_buffer_gpu_nanos: a.runtime_command_buffer_gpu_nanos.load(Relaxed),
             waits_behind_counter: a.waits_behind_counter.load(Relaxed),
@@ -3134,6 +3179,19 @@ pub struct Metrics {
     pub over_copies_imported: u64,
     /// The bytes of those copies, which count in [`over_copy_bytes`](Self::over_copy_bytes) too.
     pub over_copy_bytes_imported: u64,
+    /// Of [`over_copies_imported`](Self::over_copies_imported), buffer-to-image copies into the
+    /// optimal image.
+    pub over_copies_imported_in: u64,
+    /// The logical texel bytes of [`over_copies_imported_in`](Self::over_copies_imported_in).
+    pub over_copy_bytes_imported_in: u64,
+    /// Of [`over_copies_imported`](Self::over_copies_imported), image-to-buffer copies back into
+    /// the imported buffer.
+    pub over_copies_imported_out: u64,
+    /// The logical texel bytes of [`over_copies_imported_out`](Self::over_copies_imported_out).
+    pub over_copy_bytes_imported_out: u64,
+    /// Leading imported buffer-to-image uploads cancelled because a full-subresource clear render
+    /// pass was the segment's first use of the texture.
+    pub over_copy_in_elided: u64,
     /// Of [`over_copy_bytes`](Self::over_copy_bytes), those of a texture whose buffer's bytes
     /// shaders reach are in Private memory ([`MemoryClass::Private`], `MTLStorageModePrivate`),
     /// which no host write reaches: an exported block's
@@ -3288,6 +3346,13 @@ pub struct Metrics {
     /// and add no time to
     /// [`runtime_command_buffer_gpu_nanos`](Self::runtime_command_buffer_gpu_nanos).
     pub stamps_not_available: u64,
+    /// Total `vkGetQueryPoolResults` calls issued by completion-thread retirement rounds.
+    pub stamp_query_calls: u64,
+    /// Eligible completed command-buffer timestamp pairs attempted in completion-thread rounds.
+    pub stamp_pairs_attempted: u64,
+    /// Cumulative host wall-clock nanoseconds spent reading timestamps across nonempty completion
+    /// rounds (counted once per round, not multiplied by command-buffer count).
+    pub stamp_read_round_nanos: u64,
     /// The runtime's own command buffers passed to `vkQueueSubmit2`, none of them a Metal command
     /// buffer: the uploads, each leading a submission or going alone (zero fills, moves home and
     /// the zeroing of new textures, staging copies, acquires of another API's writes, and copies

@@ -1510,6 +1510,8 @@ field	metal2vulkan-runtime::Metrics.over_copies_dma_bufs	pub over_copies_dma_buf
 field	metal2vulkan-runtime::Metrics.over_copies_host_memory	pub over_copies_host_memory: u64
 field	metal2vulkan-runtime::Metrics.over_copies_image_memory	pub over_copies_image_memory: u64
 field	metal2vulkan-runtime::Metrics.over_copies_imported	pub over_copies_imported: u64
+field	metal2vulkan-runtime::Metrics.over_copies_imported_in	pub over_copies_imported_in: u64
+field	metal2vulkan-runtime::Metrics.over_copies_imported_out	pub over_copies_imported_out: u64
 field	metal2vulkan-runtime::Metrics.over_copies_linear	pub over_copies_linear: u64
 field	metal2vulkan-runtime::Metrics.over_copies_linear_features	pub over_copies_linear_features: u64
 field	metal2vulkan-runtime::Metrics.over_copies_pitch	pub over_copies_pitch: u64
@@ -1525,6 +1527,8 @@ field	metal2vulkan-runtime::Metrics.over_copy_bytes_dma_bufs	pub over_copy_bytes
 field	metal2vulkan-runtime::Metrics.over_copy_bytes_host_memory	pub over_copy_bytes_host_memory: u64
 field	metal2vulkan-runtime::Metrics.over_copy_bytes_image_memory	pub over_copy_bytes_image_memory: u64
 field	metal2vulkan-runtime::Metrics.over_copy_bytes_imported	pub over_copy_bytes_imported: u64
+field	metal2vulkan-runtime::Metrics.over_copy_bytes_imported_in	pub over_copy_bytes_imported_in: u64
+field	metal2vulkan-runtime::Metrics.over_copy_bytes_imported_out	pub over_copy_bytes_imported_out: u64
 field	metal2vulkan-runtime::Metrics.over_copy_bytes_linear	pub over_copy_bytes_linear: u64
 field	metal2vulkan-runtime::Metrics.over_copy_bytes_linear_features	pub over_copy_bytes_linear_features: u64
 field	metal2vulkan-runtime::Metrics.over_copy_bytes_pitch	pub over_copy_bytes_pitch: u64
@@ -1533,6 +1537,7 @@ field	metal2vulkan-runtime::Metrics.over_copy_bytes_render_reach	pub over_copy_b
 field	metal2vulkan-runtime::Metrics.over_copy_bytes_shared	pub over_copy_bytes_shared: u64
 field	metal2vulkan-runtime::Metrics.over_copy_bytes_spilled	pub over_copy_bytes_spilled: u64
 field	metal2vulkan-runtime::Metrics.over_copy_bytes_surface	pub over_copy_bytes_surface: u64
+field	metal2vulkan-runtime::Metrics.over_copy_in_elided	pub over_copy_in_elided: u64
 field	metal2vulkan-runtime::Metrics.overlapping_copies_refused	pub overlapping_copies_refused: u64
 field	metal2vulkan-runtime::Metrics.partial_variant_ragged_grids	pub partial_variant_ragged_grids: u64
 field	metal2vulkan-runtime::Metrics.partial_variant_whole_grids	pub partial_variant_whole_grids: u64
@@ -1600,6 +1605,9 @@ field	metal2vulkan-runtime::Metrics.stage_fills	pub stage_fills: u64
 field	metal2vulkan-runtime::Metrics.staging_buffer_allocations	pub staging_buffer_allocations: SiteAllocations
 field	metal2vulkan-runtime::Metrics.staging_region_allocations	pub staging_region_allocations: SiteAllocations
 field	metal2vulkan-runtime::Metrics.staging_sleeps	pub staging_sleeps: u64
+field	metal2vulkan-runtime::Metrics.stamp_pairs_attempted	pub stamp_pairs_attempted: u64
+field	metal2vulkan-runtime::Metrics.stamp_query_calls	pub stamp_query_calls: u64
+field	metal2vulkan-runtime::Metrics.stamp_read_round_nanos	pub stamp_read_round_nanos: u64
 field	metal2vulkan-runtime::Metrics.stamps_not_available	pub stamps_not_available: u64
 field	metal2vulkan-runtime::Metrics.stencil_bit_draws	pub stencil_bit_draws: u64
 field	metal2vulkan-runtime::Metrics.submissions	pub submissions: u64
