@@ -271,6 +271,8 @@ pub(crate) struct Building {
     pushed: Pushed,
     /// The current segment wrote memory the host may read: its end barrier reaches the host.
     host_written: bool,
+    /// Index buffer, resolved byte offset and type last bound in this segment's command buffer.
+    pub(crate) index_binding: Option<(vk::Buffer, u64, vk::IndexType)>,
     /// The vertex buffers bound in the current segment's command buffer: binding, buffer and
     /// offset. Vulkan keeps a binding across renderings and pipeline binds of one command buffer.
     vertex: Vec<(u32, vk::Buffer, u64)>,
@@ -524,6 +526,7 @@ impl CommandBuffer {
                         drawn: None,
                         pushed: Pushed::default(),
                         host_written: false,
+                        index_binding: None,
                         vertex: Vec::new(),
                         tally: Tally::default(),
                         presents: Vec::new(),
@@ -1156,6 +1159,7 @@ impl Building {
         self.views.unbound();
         self.drawn = None;
         self.pushed = Pushed::default();
+        self.index_binding = None;
         self.vertex.clear();
         Ok(command)
     }

@@ -825,8 +825,6 @@ pub struct RenderCommandEncoder {
     /// Vertex buffer bind commands emitted by this encoder.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) vertex_binds: usize,
-    /// The Vulkan index binding recorded in this rendering, if known.
-    index_binding: Option<(vk::Buffer, u64, vk::IndexType)>,
     /// Index buffer bind commands emitted by this encoder.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) index_binds: usize,
@@ -948,7 +946,6 @@ impl CommandBuffer {
                     facing_commands: [0; 2],
                     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
                     vertex_binds: 0,
-                    index_binding: None,
                     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
                     index_binds: 0,
                     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd), feature = "experimental-gpu-tests"))]
@@ -3173,10 +3170,10 @@ impl RenderCommandEncoder {
             }
             let binding = index.map(|(_, buffer, offset, ty)| (buffer, offset, ty));
             if let Some((buffer, offset, ty)) =
-                binding.filter(|&key| self.index_binding != Some(key))
+                binding.filter(|&key| building.index_binding != Some(key))
             {
                 device.cmd_bind_index_buffer(command, buffer, offset, ty);
-                self.index_binding = binding;
+                building.index_binding = binding;
                 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
                 {
                     self.index_binds += 1;
@@ -3330,7 +3327,7 @@ impl RenderCommandEncoder {
             building.keep_block(buffer.records());
             building.keep_executed(executed);
             building.pushes_lost();
-            self.index_binding = None;
+            building.index_binding = None;
             self.references.last = None;
             self.dirty |= REFERENCE;
         }
@@ -4118,7 +4115,7 @@ impl RenderCommandEncoder {
         // into while the encoder holds it.
         unsafe { core.device.cmd_end_rendering(self.command) };
         building.count(Metric::RenderingInterrupts);
-        self.index_binding = None;
+        building.index_binding = None;
         self.references.last = None;
         self.dirty |= REFERENCE;
         let recorded = record(building, core);

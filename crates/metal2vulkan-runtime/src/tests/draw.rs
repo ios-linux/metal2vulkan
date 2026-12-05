@@ -5022,7 +5022,8 @@ define <4 x float> @fragment(<4 x float> %rgba) {
                     }
                 }
                 assert_eq!(
-                    encoder.index_binds, 5,
+                    encoder.index_binds,
+                    if y == 0 { 5 } else { 4 },
                     "{name}: eight indexed draws at y={y}"
                 );
                 encoder.end_encoding();
@@ -5036,6 +5037,84 @@ define <4 x float> @fragment(<4 x float> %rgba) {
                 _ => BLUE,
             });
             assert_eq!(read(&color, 4), want, "{name}: the RGBA bytes");
+        });
+    }
+
+    #[cfg(all(feature = "experimental-gpu-tests", m2v_cpu_icd))]
+    #[test]
+    fn every_device_reuses_index_bindings_across_render_passes() {
+        use metal2vulkan::metal::BlendFactor;
+
+        let library = examples().expect("the runtime examples fixture");
+        let plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        let mut tinted = plain.clone();
+        let attachment = tinted.color_attachments[0].as_mut().expect("color zero");
+        attachment.blending_enabled = true;
+        attachment.source_rgb_blend_factor = BlendFactor::BlendColor;
+        each_device("index_bindings_across_passes", |name, _, device| {
+            let plain = state(name, &device, &plain);
+            let tinted = state(name, &device, &tinted);
+            let mut buffers = Buffers::new(&device);
+            let (positions, colors) = vertices(&device, &mut buffers);
+            let indices = buffers.of(&device, &[6, 0, 7, 0, 8, 0, 3, 0, 4, 0, 5, 0]);
+            let queue = device.new_command_queue(2).expect("a queue");
+            let render = |rows_per_segment: u32| {
+                let color = target(
+                    &device,
+                    PixelFormat::RGBA8Unorm,
+                    TextureUsage::RENDER_TARGET,
+                );
+                let mut pass = pass(&color, None);
+                let mut binds = 0;
+                let cb = queue.command_buffer().expect("a command buffer");
+                let event = device.new_event().expect("an event");
+                for y in 0..SIDE {
+                    if y > 0 && y.is_multiple_of(rows_per_segment) {
+                        cb.encode_signal_event(&event, u64::from(y)).expect("a signal");
+                    }
+                    let mut encoder = cb.render_command_encoder(&pass).expect("a render encoder");
+                    encoder.set_vertex_buffer(Some(&positions), 0, 0).unwrap();
+                    encoder.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
+                    encoder.set_blend_color(0.0, 0.0, 1.0, 1.0);
+                    let index = IndexBuffer {
+                        buffer: &indices,
+                        offset: if (2..6).contains(&y) { 6 } else { 0 },
+                        index_type: IndexType::UInt16,
+                    };
+                    for (half, pipeline) in [&plain, &tinted].into_iter().enumerate() {
+                        encoder.set_render_pipeline_state(pipeline).unwrap();
+                        encoder.set_scissor_rect(ScissorRect {
+                            x: half as u64 * u64::from(SIDE / 2),
+                            y: u64::from(y),
+                            width: u64::from(SIDE / 2),
+                            height: 1,
+                        });
+                        encoder
+                            .draw_indexed_primitives(PrimitiveType::Triangle, 3, index, 1, 0, 0)
+                            .unwrap();
+                    }
+                    let expected = usize::from(y.is_multiple_of(rows_per_segment) || matches!(y, 2 | 6));
+                    assert_eq!(encoder.index_binds, expected, "{name}: row {y}");
+                    binds += encoder.index_binds;
+                    encoder.end_encoding();
+                    pass.color_attachments[0].load_action = crate::LoadAction::Load;
+                }
+                run(name, &cb);
+                (binds, read(&color, 4))
+            };
+            // A fresh Vulkan command buffer per row forces the reference bind.
+            let (before, reference) = render(1);
+            let (after, pixels) = render(4);
+            assert_eq!((before, after), (8, 4), "{name}: index buffer binds");
+            assert_eq!(pixels, reference, "{name}: RGBA against fresh bindings");
+            let expected = texels(|x, y| {
+                if x < SIDE / 2 && !(2..6).contains(&y) {
+                    WHITE
+                } else {
+                    BLUE
+                }
+            });
+            assert_eq!(pixels, expected, "{name}: RGBA bytes");
         });
     }
 
