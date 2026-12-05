@@ -65,21 +65,21 @@ fn tables_bitmask_clear_resets_all_touched_slots_and_edges() {
     assert_eq!(tables.touched_textures, [0; 2]);
     assert_eq!(tables.touched_samplers, 0);
     assert_eq!(tables.copied, 0);
-    for slot in 0..BUFFER_SLOTS as usize {
+    for (slot, bound) in tables.buffers.iter().enumerate() {
         assert!(
-            matches!(tables.buffers[slot], Bound::Empty),
+            matches!(bound, Bound::Empty),
             "buffer slot {slot} must be empty after clear"
         );
     }
-    for slot in 0..TEXTURE_SLOTS as usize {
+    for (slot, texture) in tables.textures.iter().enumerate() {
         assert!(
-            tables.textures[slot].is_none(),
+            texture.is_none(),
             "texture slot {slot} must be empty after clear"
         );
     }
-    for slot in 0..SAMPLER_SLOTS as usize {
+    for (slot, sampler) in tables.samplers.iter().enumerate() {
         assert!(
-            tables.samplers[slot].is_none(),
+            sampler.is_none(),
             "sampler slot {slot} must be empty after clear"
         );
     }

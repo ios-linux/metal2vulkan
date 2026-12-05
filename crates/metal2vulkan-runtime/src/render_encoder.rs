@@ -662,18 +662,18 @@ impl RenderScratch {
     pub(crate) fn trim(&mut self) {
         self.clear();
         if self.push.capacity() > SCRATCH_BYTES_BOUND {
-            self.push = Vec::new();
+            self.push.shrink_to_fit();
         }
         for block in &mut self.blocks {
             if block.capacity() > SCRATCH_BYTES_BOUND {
-                *block = Vec::new();
+                block.shrink_to_fit();
             }
         }
         if self.vertex.capacity() > crate::kept::KEPT_BOUND {
-            self.vertex = Vec::new();
+            self.vertex.shrink_to_fit();
         }
         if self.colors.capacity() > crate::pass::MAX_COLOR_ATTACHMENTS {
-            self.colors = Vec::new();
+            self.colors.shrink_to_fit();
         }
     }
 }
