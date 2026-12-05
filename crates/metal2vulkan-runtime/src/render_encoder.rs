@@ -783,6 +783,7 @@ pub struct RenderCommandEncoder {
     winding: Winding,
     /// The front and back stencil references, saturated to 8 bits.
     stencil_reference: [u32; 2],
+    references: RecordedReferences,
     blend_color: [f32; 4],
     /// The alpha test reference's 8-bit unorm code (`metal2vulkan::bind::alpha_test_code`),
     /// Metal's 1 until set.
@@ -903,6 +904,7 @@ impl CommandBuffer {
                     cull_mode: CullMode::None,
                     winding: Winding::Clockwise,
                     stencil_reference: [0; 2],
+                    references: RecordedReferences::default(),
                     blend_color: [0.0; 4],
                     alpha_test: alpha_test_code(1.0),
                     line_width: 1.0,
@@ -1684,6 +1686,11 @@ impl RenderCommandEncoder {
         }
         self.tests = tests;
         Ok(())
+    }
+
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fn reference_commands(&self) -> usize {
+        self.references.commands
     }
 
     /// `setStencilReferenceValue:`: both faces' reference, saturated to 255 as Metal stores it.
@@ -3116,9 +3123,7 @@ impl RenderCommandEncoder {
                 if let (Some(draw), Some((offset, _))) = (bit_draws.get(at), &bits) {
                     record_tests(device, command, draw.tests, self.recorded, (true, true));
                     self.recorded = Some(draw.tests);
-                    if at == 0 || bit_draws[at - 1].reference != draw.reference {
-                        record_reference(device, command, draw.reference);
-                    }
+                    self.references.record(device, command, draw.reference);
                     if at > 0 {
                         let offset = *offset;
                         let bit = draw.bit.to_le_bytes();
@@ -3258,6 +3263,8 @@ impl RenderCommandEncoder {
             building.keep_executed(executed);
             building.pushes_lost();
             self.index_binding = None;
+            self.references.last = None;
+            self.dirty |= REFERENCE;
         }
         // After a draw by bits, the push bytes keep every fragment again, and the next draw
         // records the encoder's tests and reference where they differ from the last draw's.
@@ -3896,7 +3903,8 @@ impl RenderCommandEncoder {
                 self.recorded = Some(self.tests);
             }
             if dirty & REFERENCE != 0 {
-                record_reference(device, command, self.stencil_reference);
+                self.references
+                    .record(device, command, self.stencil_reference);
             }
             if dirty & BLEND != 0 {
                 device.cmd_set_blend_constants(command, &self.blend_color);
@@ -3991,6 +3999,8 @@ impl RenderCommandEncoder {
         unsafe { core.device.cmd_end_rendering(self.command) };
         building.count(Metric::RenderingInterrupts);
         self.index_binding = None;
+        self.references.last = None;
+        self.dirty |= REFERENCE;
         let recorded = record(building, core);
         // SAFETY: the command buffer records outside any rendering and keeps each attachment's
         // texture until it retires; each attachment stays in the layout the pass renders it in,
@@ -4205,16 +4215,61 @@ unsafe fn record_tests(
     }
 }
 
-/// Records `reference`, each face's stencil reference.
-///
-/// # Safety
-///
-/// As [`record_tests`].
-unsafe fn record_reference(device: &ash::Device, command: vk::CommandBuffer, reference: [u32; 2]) {
-    let both = [vk::StencilFaceFlags::FRONT, vk::StencilFaceFlags::BACK];
-    for (face, reference) in both.iter().zip(reference) {
+/// The stencil reference recorded for each face in this rendering, including draws by bits.
+#[derive(Default)]
+struct RecordedReferences {
+    last: Option<[u32; 2]>,
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    commands: usize,
+}
+
+impl RecordedReferences {
+    /// # Safety
+    ///
+    /// As [`record_tests`].
+    unsafe fn record(&mut self, device: &ash::Device, command: vk::CommandBuffer, pair: [u32; 2]) {
+        let old = self.last.replace(pair);
+        if old == Some(pair) {
+            return;
+        }
+        // SAFETY: the caller records with stencil reference dynamic.
+        unsafe {
+            if pair[0] == pair[1] {
+                self.set(
+                    device,
+                    command,
+                    vk::StencilFaceFlags::FRONT | vk::StencilFaceFlags::BACK,
+                    pair[0],
+                );
+            } else {
+                for (i, face) in [vk::StencilFaceFlags::FRONT, vk::StencilFaceFlags::BACK]
+                    .into_iter()
+                    .enumerate()
+                {
+                    if old.is_none_or(|was| was[i] != pair[i]) {
+                        self.set(device, command, face, pair[i]);
+                    }
+                }
+            }
+        }
+    }
+
+    /// # Safety
+    ///
+    /// As [`record_tests`].
+    unsafe fn set(
+        &mut self,
+        device: &ash::Device,
+        command: vk::CommandBuffer,
+        face: vk::StencilFaceFlags,
+        value: u32,
+    ) {
         // SAFETY: by the caller.
-        unsafe { device.cmd_set_stencil_reference(command, *face, reference) };
+        unsafe { device.cmd_set_stencil_reference(command, face, value) };
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        {
+            self.commands += 1;
+        }
     }
 }
 

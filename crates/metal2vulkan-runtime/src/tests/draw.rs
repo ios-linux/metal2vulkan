@@ -1395,6 +1395,88 @@ pub(crate) mod on_device {
         });
     }
 
+    /// Draw both windings in each column. Only the front face can pass in the upper half,
+    /// only the back in the lower half. Each compares its reference against cleared stencil.
+    #[test]
+    fn every_device_records_only_changed_stencil_references() {
+        use metal2vulkan::metal::Winding;
+
+        let Some(library) = examples() else {
+            return;
+        };
+        let mut d = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        d.stencil_format = Some(PixelFormat::Stencil8);
+        each_device("stencil_references", |name, _, device| {
+            let state = state(name, &device, &d);
+            let mut buffers = Buffers::new(&device);
+            let (positions, colors) = vertices(&device, &mut buffers);
+            let color = target(
+                &device,
+                PixelFormat::RGBA8Unorm,
+                TextureUsage::RENDER_TARGET,
+            );
+            let stencil = target(&device, PixelFormat::Stencil8, TextureUsage::RENDER_TARGET);
+            let queue = device.new_command_queue(4).expect("a queue");
+            let cb = queue.command_buffer().expect("a command buffer");
+            let mut pass = pass(&color, Some(&stencil));
+            let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
+            for y in [0, SIDE / 2] {
+                let mut encoder = cb.render_command_encoder(&pass).expect("a render encoder");
+                draw(encoder.set_render_pipeline_state(&state));
+                draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
+                draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
+                let mut equal = DepthStencilDescriptor::default();
+                let (front, back) = if y == 0 {
+                    (CompareFunction::Equal, CompareFunction::Never)
+                } else {
+                    (CompareFunction::Never, CompareFunction::Equal)
+                };
+                equal.front_face_stencil.stencil_compare_function = front;
+                equal.back_face_stencil.stencil_compare_function = back;
+                let equal = device.new_depth_stencil_state(&equal);
+                draw(encoder.set_depth_stencil_state(Some(&equal)));
+                let columns = [
+                    (0, 0, 1),
+                    (0, 0, 1),
+                    (1, 1, 2),
+                    (1, 0, 3),
+                    (1, 2, 4),
+                    (0, 3, 6),
+                    (255, 255, 7),
+                    (300, 260, 7),
+                ];
+                for (x, (front, back, count)) in columns.into_iter().enumerate() {
+                    encoder.set_scissor_rect(ScissorRect {
+                        x: x as u64,
+                        y: u64::from(y),
+                        width: 1,
+                        height: u64::from(SIDE / 2),
+                    });
+                    encoder.set_stencil_front_back_reference_value(front, back);
+                    if x == 3 {
+                        draw(encoder.draw_primitives(PrimitiveType::Point, 0, 1, 1, 0));
+                    }
+                    for winding in [Winding::Clockwise, Winding::CounterClockwise] {
+                        encoder.set_front_facing_winding(winding);
+                        draw(encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
+                    }
+                    assert_eq!(encoder.reference_commands(), count, "{name}: ({x}, {y})");
+                }
+                encoder.end_encoding();
+                pass.color_attachments[0].load_action = crate::LoadAction::Load;
+            }
+            run(name, &cb);
+            let want = texels(|x, y| {
+                if x < 2 || (x == 5 && y < SIDE / 2) || (x == 3 && y >= SIDE / 2) {
+                    BLUE
+                } else {
+                    BLACK
+                }
+            });
+            assert_eq!(read(&color, 4), want, "{name}: RGBA bytes");
+        });
+    }
+
     /// A stencil state that replaces marks the top half; one that tests keeps a later draw there.
     #[test]
     fn every_device_marks_and_tests_the_stencil() {
