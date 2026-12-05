@@ -810,6 +810,8 @@ pub struct RenderCommandEncoder {
     /// Whether the last draw recorded an empty scissor, for points it does not rasterize
     /// ([`RenderCommandEncoder::draw_primitives`]).
     hidden: bool,
+    /// The last recorded count-one scissor, including its viewport intersection.
+    single_scissor: Option<vk::Rect2D>,
     /// The dynamic state to record before the next draw.
     dirty: u32,
     /// Viewport and scissor commands emitted by this encoder, for the on-device draw test.
@@ -934,6 +936,7 @@ impl CommandBuffer {
                     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
                     bias_commands: [0; 2],
                     hidden: false,
+                    single_scissor: None,
                     recorded: RecordedTests::default(),
                     dirty: ALL,
                     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -3938,10 +3941,15 @@ impl RenderCommandEncoder {
                         *scissor = rect(self.drawn_through(at));
                     }
                 }
-                device.cmd_set_scissor_with_count(command, &scissors[..count]);
-                #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-                {
-                    self.clip_commands[1] += 1;
+                // Multi-viewport commands replace both the count and the rectangle array.
+                let single = (count == 1).then(|| scissors[0]);
+                if single.is_none() || single != self.single_scissor {
+                    device.cmd_set_scissor_with_count(command, &scissors[..count]);
+                    self.single_scissor = single;
+                    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                    {
+                        self.clip_commands[1] += 1;
+                    }
                 }
                 self.hidden = hidden;
             }

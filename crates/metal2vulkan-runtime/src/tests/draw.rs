@@ -1808,6 +1808,86 @@ pub(crate) mod on_device {
         });
     }
 
+    /// Different Metal rectangles can cover the same pixels through viewport zero.
+    #[cfg(all(feature = "experimental-gpu-tests", m2v_cpu_icd))]
+    #[test]
+    fn every_device_elides_viewport_clipped_scissors() {
+        use metal2vulkan::metal::BlendFactor;
+
+        let library = examples().expect("the runtime examples fixture");
+        let plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        let mut tinted = plain.clone();
+        let attachment = tinted.color_attachments[0].as_mut().expect("color zero");
+        attachment.blending_enabled = true;
+        attachment.source_rgb_blend_factor = BlendFactor::BlendColor;
+        each_device("viewport_clipped_scissors", |name, _, device| {
+            let plain = state(name, &device, &plain);
+            let tinted = state(name, &device, &tinted);
+            let mut buffers = Buffers::new(&device);
+            let (positions, colors) = vertices(&device, &mut buffers);
+            let queue = device.new_command_queue(2).expect("a queue");
+            let viewport = Viewport {
+                origin_x: 0.0,
+                origin_y: 0.0,
+                width: f64::from(SIDE / 2),
+                height: f64::from(SIDE),
+                znear: 0.0,
+                zfar: 1.0,
+            };
+            let render = |reference: bool| {
+                let color = target(&device, PixelFormat::RGBA8Unorm, TextureUsage::RENDER_TARGET);
+                let cb = queue.command_buffer().expect("a command buffer");
+                let mut pass = pass(&color, None);
+                let mut commands = 0;
+                for y in [0, SIDE / 2] {
+                    let mut encoder = cb.render_command_encoder(&pass).expect("a render encoder");
+                    encoder.set_vertex_buffer(Some(&positions), 0, 0).unwrap();
+                    encoder.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
+                    for (i, x) in [0, 0, 2, 2, 2, 2, 3u64].into_iter().enumerate() {
+                        // The vertex shader always selects viewport zero. The two-viewport
+                        // reference emits every dirty scissor with identical coverage.
+                        if reference || i == 3 {
+                            encoder.set_viewports(&[viewport; 2]).unwrap();
+                        } else {
+                            encoder.set_viewport(viewport).unwrap();
+                        }
+                        let pipeline = if matches!(i, 1 | 3 | 6) { &tinted } else { &plain };
+                        encoder.set_render_pipeline_state(pipeline).unwrap();
+                        let tint = if (y == 0) == (i != 6) { GREEN } else { BLUE };
+                        encoder.set_blend_color(tint[0], tint[1], tint[2], tint[3]);
+                        encoder.set_scissor_rect(ScissorRect {
+                            x,
+                            y: u64::from(y),
+                            width: u64::from(SIDE) - (i % 2) as u64 - x,
+                            height: u64::from(SIDE / 2),
+                        });
+                        encoder.draw_primitives(PrimitiveType::Triangle, 6, 3, 1, 0).unwrap();
+                        let expected = if reference { i + 1 } else { [1, 1, 2, 3, 4, 4, 5][i] };
+                        assert_eq!(encoder.clip_commands[1], expected, "{name}: draw {i}, y={y}");
+                    }
+                    commands += encoder.clip_commands[1];
+                    encoder.end_encoding();
+                    pass.color_attachments[0].load_action = crate::LoadAction::Load;
+                }
+                run(name, &cb);
+                (commands, read(&color, 4))
+            };
+            let (before, reference) = render(true);
+            let (after, pixels) = render(false);
+            assert_eq!((before, after), (14, 10), "{name}: scissor commands");
+            assert_eq!(pixels, reference, "{name}: RGBA bytes against forced emission");
+            let expected = texels(|x, y| match x {
+                0 | 1 if y < SIDE / 2 => GREEN,
+                0 | 1 => BLUE,
+                2 => WHITE,
+                3 if y < SIDE / 2 => BLUE,
+                3 => GREEN,
+                _ => BLACK,
+            });
+            assert_eq!(pixels, expected, "{name}: RGBA bytes");
+        });
+    }
+
     /// A color-masked draw writes stencil on front faces only. A white draw then tests
     /// the low bit in even columns and compares with a zero mask in odd columns.
     #[test]
