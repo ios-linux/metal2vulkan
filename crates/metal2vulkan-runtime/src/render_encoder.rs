@@ -983,7 +983,7 @@ fn begin(
             .map(|texture| (TextureObject::object(texture).placement(), Access::Write));
         building.places(places)?;
     }
-    building.overs_before(overs(), false)?;
+    let first_clear = building.overs_before_pass(overs(), false, pass.full_clear_imported_target())?;
     let opens = building.opens_command_buffer();
     let command = building.ordered_command()?;
     // The attachments and resolve textures the pass writes, marked after `ordered_command`, which
@@ -1084,6 +1084,9 @@ fn begin(
     // texture until it retires; each attachment, and each stand-in, is in the layout the pass
     // names.
     unsafe { pass.begin(device, command, false) };
+    if let Some(id) = first_clear {
+        building.cancel_first_clear_lean(id);
+    }
     Ok((pass, command, visibility))
 }
 

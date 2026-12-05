@@ -1945,7 +1945,6 @@ impl Counters {
     }
 
     /// Records a leading imported buffer-to-image copy elided by a full-subresource clear.
-    #[allow(dead_code)]
     pub(crate) fn over_copy_in_elided(&self) {
         self.atomics.over_copy_in_elided.fetch_add(1, Relaxed);
     }

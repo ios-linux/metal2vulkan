@@ -380,6 +380,24 @@ impl Overs {
         self.untracked = true;
     }
 
+    /// Whether `texture` (`TextureInner::id()`) already has an entry in this segment.
+    pub(crate) fn has_used(&self, texture: u32) -> bool {
+        self.used.iter().any(|used| used.texture == texture)
+    }
+
+    /// Cancels only the leading upload (`leans = false`) for `texture` in this segment after a
+    /// proven full-subresource clear has been recorded as the segment's first use of `texture`.
+    /// Returns true if a pending leading upload was actually cancelled.
+    pub(crate) fn cancel_first_clear_lean(&mut self, texture: u32) -> bool {
+        if let Some(used) = self.used.iter_mut().rev().find(|u| u.texture == texture) {
+            if used.leans {
+                used.leans = false;
+                return true;
+            }
+        }
+        false
+    }
+
     /// Whether a texture the segment used has an image ahead of its buffer: a command wrote it
     /// since its bytes last went back. While none has, a command's reads of buffers owe nothing.
     pub(crate) fn ahead(&self) -> bool {

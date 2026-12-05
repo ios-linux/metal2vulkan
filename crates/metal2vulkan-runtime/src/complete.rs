@@ -32,9 +32,10 @@ use crate::error::Error;
 use crate::event::{self, EventInner, Listener};
 use crate::fault;
 use crate::queue::QueueInner;
+use crate::readback;
 use crate::submit::{Ended, Finished, Upload};
 use crate::times::{self, Calibration, OwnEnd, Spans};
-use ash::vk;
+use ash::vk::{self, Handle};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -531,7 +532,7 @@ impl Retiree {
         }
     }
 
-    /// Whether this retiree has an eligible timestamp pair (`CommandBufferInner::stamp_pair`).
+    /// Whether this retiree has an eligible timestamp pair (`CbInner::stamp_pair`).
     fn stamp_pair(&self) -> Option<times::Pair> {
         match &self.item {
             Item::Command {
@@ -540,20 +541,6 @@ impl Retiree {
                 written: 2,
                 ..
             } => cb.stamp_pair(),
-            _ => None,
-        }
-    }
-
-    /// A completed command buffer's two timestamps, where it recorded both: the read does not
-    /// wait (`readback::timestamps`), so a pair a cancelled submission never wrote reads as none.
-    fn stamps(&self, core: &Core) -> Option<(u64, u64)> {
-        match &self.item {
-            Item::Command {
-                cb,
-                error: None,
-                written: 2,
-                ..
-            } => cb.stamps(core),
             _ => None,
         }
     }
@@ -804,20 +791,11 @@ pub(crate) fn run(core: Arc<Core>) {
             let read = times::host_time();
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             done.enter(format!("reading {} retirees' timestamps", retire.len()));
-            let mut pairs_attempted = 0_u64;
-            let stamps: Vec<Option<(u64, u64)>> = retire
-                .iter()
-                .map(|retiree| {
-                    if retiree.stamp_pair().is_some() {
-                        pairs_attempted += 1;
-                    }
-                    retiree.stamps(&core)
-                })
-                .collect();
+            let (stamps, query_calls, pairs_attempted) = read_round_stamps(&retire, &core);
             let stamped = times::host_time();
             if pairs_attempted > 0 {
                 core.counters.stamp_read_round(
-                    pairs_attempted,
+                    query_calls,
                     pairs_attempted,
                     stamped.saturating_sub(read),
                 );
@@ -979,6 +957,163 @@ pub(crate) fn run(core: Arc<Core>) {
     let fired = std::mem::take(&mut state.fire);
     drop(state);
     drop((watched, fired));
+}
+
+/// One eligible retiree timestamp pair scheduled for readback in a completion round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StampEntry {
+    pool_raw: u64,
+    pool: vk::QueryPool,
+    first: u32,
+    retire_index: usize,
+}
+
+/// Sorts eligible pairs by `(pool_raw, first)` and groups strictly contiguous pairs
+/// (`next.first == prev.first + 2` in the same pool) into index ranges without bridging gaps.
+fn coalesce_stamp_runs(entries: &mut [StampEntry]) -> Vec<std::ops::Range<usize>> {
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    if entries.len() > 1 {
+        entries.sort_unstable_by_key(|e| (e.pool_raw, e.first));
+    }
+    let mut runs = Vec::new();
+    let mut start = 0;
+    for i in 1..entries.len() {
+        let prev = entries[i - 1];
+        let curr = entries[i];
+        let adjacent =
+            curr.pool_raw == prev.pool_raw && prev.first.checked_add(2) == Some(curr.first);
+        if !adjacent {
+            runs.push(start..i);
+            start = i;
+        }
+    }
+    runs.push(start..entries.len());
+    runs
+}
+
+/// Reads timestamps for all eligible completed retirees in one round, coalescing contiguous
+/// query pairs in the same pool into single `vkGetQueryPoolResults` calls with
+/// `TYPE_64 | WITH_AVAILABILITY` (and no `WAIT`/`PARTIAL`). Preserves original retiree index order
+/// and counts `Metric::StampsNotAvailable` once for every eligible attempted pair without both
+/// timestamps available.
+fn read_round_stamps(retire: &[Retiree], core: &Core) -> (Vec<Option<(u64, u64)>>, u64, u64) {
+    let mut stamps = vec![None; retire.len()];
+    let mut entries = Vec::new();
+    for (retire_index, retiree) in retire.iter().enumerate() {
+        if let Some(pair) = retiree.stamp_pair() {
+            entries.push(StampEntry {
+                pool_raw: pair.pool.as_raw(),
+                pool: pair.pool,
+                first: pair.first,
+                retire_index,
+            });
+        }
+    }
+    let pairs_attempted = entries.len() as u64;
+    if entries.is_empty() {
+        return (stamps, 0, 0);
+    }
+    if entries.len() == 1 {
+        let entry = entries[0];
+        let pair = times::Pair {
+            pool: entry.pool,
+            first: entry.first,
+        };
+        // SAFETY: the pair's pool is the device's, and only this retiree's subsequent retirement
+        // resets its two queries after this read returns.
+        stamps[entry.retire_index] = unsafe { pair.times(&core.device, &core.counters) };
+        return (stamps, 1, 1);
+    }
+    let runs = coalesce_stamp_runs(&mut entries);
+    let max_run = runs.iter().map(|r| r.len()).max().unwrap_or(0);
+    let mut records = vec![[0_u64; 2]; max_run * 2];
+    let mut query_calls = 0_u64;
+    for range in runs {
+        let run = &entries[range];
+        query_calls += 1;
+        if run.len() == 1 {
+            let entry = run[0];
+            let pair = times::Pair {
+                pool: entry.pool,
+                first: entry.first,
+            };
+            // SAFETY: as above.
+            stamps[entry.retire_index] = unsafe { pair.times(&core.device, &core.counters) };
+            continue;
+        }
+        let first = run[0].first;
+        let pool = run[0].pool;
+        let slice = &mut records[..run.len() * 2];
+        // SAFETY: `run` contains strictly contiguous pairs `[first, first + 2*run.len())` in
+        // `pool`, each owned by a live retiree in `retire` whose queries are only reset later
+        // during retirement.
+        let ok = unsafe { readback::timestamps_batch(&core.device, pool, first, slice) };
+        if ok {
+            for (entry, q) in run.iter().zip(slice.chunks_exact(2)) {
+                if q[0][1] != 0 && q[1][1] != 0 {
+                    stamps[entry.retire_index] = Some((q[0][0], q[1][0]));
+                } else {
+                    core.counters.count(Metric::StampsNotAvailable);
+                }
+            }
+        } else {
+            for _ in run {
+                core.counters.count(Metric::StampsNotAvailable);
+            }
+        }
+    }
+    (stamps, query_calls, pairs_attempted)
+}
+
+#[cfg(test)]
+mod stamp_batch_tests {
+    use super::*;
+
+    fn entry(pool_raw: u64, first: u32, retire_index: usize) -> StampEntry {
+        StampEntry {
+            pool_raw,
+            pool: vk::QueryPool::from_raw(pool_raw),
+            first,
+            retire_index,
+        }
+    }
+
+    #[test]
+    fn coalesces_ascending_and_descending_pairs_without_bridging_gaps() {
+        let mut entries = vec![
+            entry(1, 6, 0),
+            entry(1, 2, 1),
+            entry(1, 4, 2),
+            entry(1, 10, 3), // gap at 8 (pending pair)
+            entry(2, 0, 4),
+            entry(2, 2, 5),
+        ];
+        let runs = coalesce_stamp_runs(&mut entries);
+        assert_eq!(runs, vec![0..3, 3..4, 4..6]);
+        let run0: Vec<(u32, usize)> = entries[runs[0].clone()]
+            .iter()
+            .map(|e| (e.first, e.retire_index))
+            .collect();
+        assert_eq!(run0, vec![(2, 1), (4, 2), (6, 0)]);
+        assert_eq!(entries[runs[1].start].first, 10);
+        assert_eq!(entries[runs[1].start].retire_index, 3);
+        let run2: Vec<(u32, usize)> = entries[runs[2].clone()]
+            .iter()
+            .map(|e| (e.first, e.retire_index))
+            .collect();
+        assert_eq!(run2, vec![(0, 4), (2, 5)]);
+    }
+
+    #[test]
+    fn handles_empty_and_single_entries() {
+        let mut empty: Vec<StampEntry> = Vec::new();
+        assert!(coalesce_stamp_runs(&mut empty).is_empty());
+
+        let mut single = vec![entry(7, 14, 2)];
+        assert_eq!(coalesce_stamp_runs(&mut single), vec![0..1]);
+    }
 }
 
 fn nanos(duration: Duration) -> u64 {

@@ -789,6 +789,60 @@ thread_local! {
 }
 
 impl Pass {
+    /// Where this pass is a single-target, single-sample, non-resolving, non-stand-in full-extent
+    /// colour `CLEAR + STORE` on an imported (non-exported) copied-over texture's base level and
+    /// layer, returns that texture's `TextureInner::id()`. A segment whose first use of that
+    /// texture is this pass may safely cancel its leading buffer-to-image upload once `pass.begin`
+    /// has been recorded (`crate::over::Overs::cancel_first_clear_lean`).
+    pub(crate) fn full_clear_imported_target(&self) -> Option<u32> {
+        if self.depth.is_some()
+            || self.stencil.is_some()
+            || self.resolving
+            || self.layers != 1
+            || self.samples != vk::SampleCountFlags::TYPE_1
+        {
+            return None;
+        }
+        let mut color_iter = self.colors.iter().flatten();
+        let target = color_iter.next()?;
+        if color_iter.next().is_some() {
+            return None;
+        }
+        if target.resolve.is_some()
+            || target.stand_in.is_some()
+            || target.load != vk::AttachmentLoadOp::CLEAR
+            || target.store != vk::AttachmentStoreOp::STORE
+        {
+            return None;
+        }
+        let a = &target.attachment;
+        if a.aspects != vk::ImageAspectFlags::COLOR
+            || a.level != 0
+            || a.layer != 0
+            || a.layers != 1
+            || a.volume
+            || self.reach != a.extent
+            || self.area != a.extent
+        {
+            return None;
+        }
+        let inner = TextureObject::object(&target.texture);
+        if !inner.copied_shared() {
+            return None;
+        }
+        let (_, copy) = inner.copied_over()?;
+        if !copy.imported
+            || copy.exported
+            || a.image != copy.image
+            || copy.region.image_extent.width != a.extent[0]
+            || copy.region.image_extent.height != a.extent[1]
+            || copy.region.image_extent.depth != 1
+        {
+            return None;
+        }
+        Some(inner.id())
+    }
+
     /// Every attachment's image once, colors first: the stencil attachment's only where there is
     /// no depth attachment, whose image it otherwise is.
     pub(crate) fn targets(&self) -> impl Iterator<Item = &Target> {

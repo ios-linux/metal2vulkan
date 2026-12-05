@@ -1786,6 +1786,36 @@ impl Building {
         self.record_overs(copies)
     }
 
+    /// Pass-specific [`overs_before`](Self::overs_before) that checks, in the exact segment the
+    /// pass will record into (after any pending-signal split), whether `full_clear_id` has not yet
+    /// been used in that segment. Returns that id when eligible so the caller may cancel only its
+    /// leading upload once `pass.begin` has been recorded.
+    pub(crate) fn overs_before_pass<'a>(
+        &mut self,
+        reached: impl IntoIterator<Item = (Reached<'a>, Access)>,
+        unbound: bool,
+        full_clear_id: Option<u32>,
+    ) -> Result<Option<u32>, Error> {
+        if !self.copies_over() {
+            return Ok(None);
+        }
+        if !self.last().signals.is_empty() {
+            self.split()?;
+        }
+        let first_clear = full_clear_id.filter(|id| !self.last().overs.has_used(*id));
+        let copies = self.overs_owed(reached, unbound);
+        self.record_overs(copies)?;
+        Ok(first_clear)
+    }
+
+    /// Cancels the leading upload for `texture` in the current segment after a proven full-extent
+    /// clear pass has begun, counting the elided upload in [`Metrics::over_copy_in_elided`].
+    pub(crate) fn cancel_first_clear_lean(&mut self, texture: u32) {
+        if self.last().overs.cancel_first_clear_lean(texture) {
+            self.device.core().counters.over_copy_in_elided();
+        }
+    }
+
     /// The copies a command that reaches `reached`, `unbound` where it reaches memory through an
     /// address outside its resources, needs first (`crate::over`), in the current segment, which
     /// the caller records ([`record_overs`](Self::record_overs)): a draw's, which ends its pass's
@@ -1991,15 +2021,6 @@ impl CbInner {
     /// Its timestamp pair, where it took one, for completion-thread readback.
     pub(crate) fn stamp_pair(&self) -> Option<times::Pair> {
         lock(&self.state).stamps
-    }
-
-    /// Its start and end timestamps, once its submission signalled having recorded both: none
-    /// where it took no pair, or where its pair reads as not available ([`Pair::times`]).
-    pub(crate) fn stamps(&self, core: &Core) -> Option<(u64, u64)> {
-        let pair = lock(&self.state).stamps?;
-        // SAFETY: the pair's pool is the device's, and only this command buffer's retirement
-        // resets its two queries, after this read.
-        unsafe { pair.times(&core.device, &core.counters) }
     }
 }
 
