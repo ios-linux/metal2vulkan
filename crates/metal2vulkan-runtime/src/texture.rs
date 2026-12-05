@@ -72,7 +72,7 @@ use metal2vulkan::metal::{
 use metal2vulkan::pipeline::PrecisionNote;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// `MTLStorageMode` of a texture. Shared, Managed and Private textures are all device images;
 /// Shared and Managed differ from Private only in that [`Texture::replace_region`] and
@@ -258,6 +258,9 @@ pub(crate) struct TextureInner {
     /// count of the image a pass rendered into (`Texture::attachment`), kept until the texture is
     /// gone or, past [`attachment_bound`], evicted while idle ([`AttachmentViews`]).
     attachments: Mutex<AttachmentViews>,
+    /// Published on first use for a texture with one possible attachment view. The list
+    /// still owns its destruction, and command buffers take their usual holds.
+    sole_attachment: OnceLock<Arc<AttachmentView>>,
     /// Its view of its image's shadow, where a draw may read an attachment through it on a device
     /// without the attachment feedback loop (`crate::shadow`): the sampled view's own type,
     /// mapping and range, and the view once a draw read through it, which its second element
@@ -330,9 +333,9 @@ impl ShadowView {
 
 /// An image view of one level and layers of a texture's image, for render passes: its texture's
 /// list holds it ([`AttachmentViews`]), and so does each command buffer not yet retired whose pass
-/// rendered into it, from that pass's begin (`crate::kept::ByKind::attachment_views`). A hold is
-/// taken only under the list's lock, so a view the lock finds with the list's count alone is idle,
-/// and stays idle while the lock is held.
+/// rendered into it, from that pass's begin (`crate::kept::ByKind::attachment_views`). An evictable view
+/// takes new holds only under the list's lock, so one found with the list's count alone stays
+/// idle while the lock is held.
 pub(crate) struct AttachmentView {
     level: u32,
     /// Its first layer: a slice, or a 3D image's depth plane.
@@ -403,8 +406,7 @@ fn evict_idle(core: &Core, views: &mut Vec<(Arc<AttachmentView>, u64)>, room: us
 pub(crate) struct Attachment {
     /// The image view of the level and layers, every aspect, with the identity swizzle.
     pub(crate) view: vk::ImageView,
-    /// The texture's view, `view`, as its list keeps it: a hold taken under the list's lock,
-    /// which the pass's command buffer keeps until it retires ([`AttachmentView`]). `None` for a
+    /// The pass's command buffer holds the view until it retires ([`AttachmentView`]). `None` for a
     /// resolve image's view, which its texture keeps for its life.
     pub(crate) held: Option<Arc<AttachmentView>>,
     pub(crate) image: vk::Image,
@@ -1754,6 +1756,7 @@ impl Device {
             view: None,
             emulation: plan.emulation,
             attachments: Mutex::default(),
+            sole_attachment: OnceLock::new(),
             shadow: None,
             levels: Mutex::new(None),
         };
@@ -2085,6 +2088,7 @@ impl Device {
             view: None,
             emulation: plan.emulation,
             attachments: Mutex::default(),
+            sole_attachment: OnceLock::new(),
             shadow,
             levels: Mutex::new(None),
         };
@@ -5183,6 +5187,7 @@ impl Texture {
             }),
             emulation: plan.emulation,
             attachments: Mutex::default(),
+            sole_attachment: OnceLock::new(),
             shadow,
             levels: Mutex::new(None),
         };
@@ -6097,6 +6102,28 @@ pub(crate) trait TextureObject {
                 }))
             }
         };
+        let attachment = |held: Arc<AttachmentView>| Attachment {
+            view: held.view,
+            held: Some(held),
+            image: image.image,
+            level: level_in_image,
+            layer,
+            layers,
+            volume: plane.is_some(),
+            aspects: image.aspects,
+            home: image.home,
+            extent: [(d.width >> level).max(1), (d.height >> level).max(1)],
+            format: self.object().format,
+            samples: vk::SampleCountFlags::from_raw(d.sample_count),
+            linear: image.stand_ins.is_some(),
+        };
+        if let Some(held) =
+            self.object().sole_attachment.get().filter(|held| {
+                (held.level, held.layer, held.layers) == (level_in_image, first, layers)
+            })
+        {
+            return Ok(attachment(Arc::clone(held)));
+        }
         let mut kept = lock(&self.object().attachments);
         let take = kept.takes;
         kept.takes += 1;
@@ -6145,25 +6172,16 @@ pub(crate) trait TextureObject {
                     view,
                 });
                 kept.views.push((Arc::clone(&held), take));
+                if d.mipmap_level_count == 1 && slices(d) == 1 && plane.is_none() && layers == 1 {
+                    self.object()
+                        .sole_attachment
+                        .get_or_init(|| Arc::clone(&held));
+                }
                 held
             }
         };
         drop(kept);
-        Ok(Attachment {
-            view: held.view,
-            held: Some(held),
-            image: image.image,
-            level: level_in_image,
-            layer,
-            layers,
-            volume: plane.is_some(),
-            aspects: image.aspects,
-            home: image.home,
-            extent: [(d.width >> level).max(1), (d.height >> level).max(1)],
-            format: self.object().format,
-            samples: vk::SampleCountFlags::from_raw(d.sample_count),
-            linear: image.stand_ins.is_some(),
-        })
+        Ok(attachment(held))
     }
 
     /// The unit its copies move; `None` where no copy is built.
@@ -6617,6 +6635,12 @@ pub(crate) trait TextureObject {
             },
         };
         Some((&named.buffer, copy))
+    }
+
+    /// Number of attachment lookups that took the view list's lock.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    fn attachment_list_takes(&self) -> u64 {
+        lock(&self.object().attachments).takes
     }
 
     /// For the device tests: the attachment views it keeps, each its level and first layer in the
@@ -7100,6 +7124,7 @@ impl Device {
             view: None,
             emulation: FormatEmulation::Direct,
             attachments: Mutex::default(),
+            sole_attachment: OnceLock::new(),
             shadow: None,
             levels: Mutex::new(None),
         };
@@ -7382,6 +7407,7 @@ impl Device {
             view: None,
             emulation: plan.emulation,
             attachments: Mutex::default(),
+            sole_attachment: OnceLock::new(),
             shadow,
             levels: Mutex::new(None),
         };
