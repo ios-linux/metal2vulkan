@@ -4041,14 +4041,19 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
     /// then its buffer. Each column exposes the indices fetched by that draw.
     #[test]
     fn every_device_binds_only_changed_indices_within_an_encoder() {
+        use crate::buffer::BufferObject;
+
         let Some(library) = examples() else {
             return;
         };
         let d = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
         each_device("index_binds", |name, _, device| {
             let state = state(name, &device, &d);
-            let mut buffers = Buffers::new(&device);
-            let mut other = Buffers::new(&device);
+            // Each block fills a Shared allocation, so both start at byte zero
+            // in different Vulkan buffers.
+            let block_len = MemoryClass::Shared.block_len();
+            let mut buffers = Buffers::sized(&device, block_len);
+            let mut other = Buffers::sized(&device, block_len);
             // At byte 0, three u16 indices draw blue. At byte 8, u16 reads [0, 0, 1]
             // (degenerate) and u32 reads [0, 1, 2] (the upper half in green).
             let first = [3, 0, 4, 0, 5, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0];
@@ -4079,6 +4084,14 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
                 buffer: &b,
                 ..green
             };
+            let (green_handle, green_base) = green.buffer.device_range();
+            let (white_handle, white_base) = white.buffer.device_range();
+            assert_ne!(green_handle, white_handle, "{name}: index buffer handles");
+            assert_eq!(
+                green_base + green.offset,
+                white_base + white.offset,
+                "{name}: resolved index offsets"
+            );
             let mut pass = pass(&color, None);
             for y in [0, SIDE / 2] {
                 let mut encoder = cb.render_command_encoder(&pass).expect("a render encoder");
