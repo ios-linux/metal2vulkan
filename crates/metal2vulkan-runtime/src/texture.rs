@@ -2084,6 +2084,7 @@ impl Device {
                     .exported_over(&texture.inner, &copy, Arc::clone(addressed));
             }
         }
+        #[cfg(feature = "surface-diag")]
         if let Some(diag) = core.counters.surface_diagnostics() {
             if let Some(named) = texture
                 .inner
@@ -5211,6 +5212,7 @@ impl Texture {
 
     /// No Metal counterpart: the payload bytes of a full level-zero two-dimensional blit,
     /// excluding row padding. Returns `None` if the texture has no buffer-copy unit.
+    #[cfg(feature = "surface-diag")]
     pub fn surface_diagnostic_blit_bytes(&self) -> Option<u64> {
         let unit = self.unit()?;
         let d = self.descriptor();
@@ -6564,6 +6566,7 @@ pub(crate) trait TextureObject {
             class: device_copy.is_none().then_some(block.memory.class),
             imported: device_copy.is_none() && block.memory.imported(),
             exported: device_copy.is_none() && block.memory.exported(),
+            #[cfg(feature = "surface-diag")]
             diagnostic_import: inner.core.counters.surface_diagnostics().map(|_| {
                 crate::surface_diag::ImportKind::of(block.memory.own, device_copy.is_some())
             }),
@@ -7071,6 +7074,7 @@ pub(crate) struct OverCopy {
     /// The bytes shaders reach are in an exported block, whose copies in wait for an event that
     /// changes them (`crate::over::ExportedOvers`).
     pub(crate) exported: bool,
+    #[cfg(feature = "surface-diag")]
     pub(crate) diagnostic_import: Option<crate::surface_diag::ImportKind>,
     /// Why the texture is not in place (the pair of [`Metrics`](crate::Metrics) its copies count
     /// in too), and its pixel format, size and usage: the kind its copies name

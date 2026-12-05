@@ -747,6 +747,7 @@ pub(crate) mod event_step {
 
 #[derive(Default)]
 struct Atomics {
+    #[cfg(feature = "surface-diag")]
     surface_diagnostics: Option<Box<crate::surface_diag::SurfaceDiagnostics>>,
     /// [`Gauges::threads`]: each slot a running thread's id, 0 where none holds it.
     threads: [AtomicU64; THREADS],
@@ -1052,6 +1053,7 @@ impl Counters {
         }
     }
 
+    #[cfg(feature = "surface-diag")]
     /// Called at device creation before any reference to the counters is shared.
     pub(crate) fn enable_surface_diagnostics(&mut self) {
         Arc::get_mut(&mut self.atomics)
@@ -1059,6 +1061,7 @@ impl Counters {
             .surface_diagnostics = Some(Box::default());
     }
 
+    #[cfg(feature = "surface-diag")]
     pub(crate) fn surface_diagnostics(&self) -> Option<&crate::surface_diag::SurfaceDiagnostics> {
         self.atomics.surface_diagnostics.as_deref()
     }

@@ -452,7 +452,9 @@ pub struct DeviceOptions {
     /// mapping of its own.
     pub block_mappings: Option<Arc<dyn BlockMappings>>,
     /// No Metal counterpart: log external image capabilities and bounded copy diagnostics for
-    /// textures over buffers. Defaults to false. This does not affect memory or texture choices.
+    /// textures over buffers. Available with the surface-diag Cargo feature. Defaults to false.
+    /// This does not affect memory or texture choices.
+    #[cfg(feature = "surface-diag")]
     pub surface_diagnostics: bool,
     /// Device extensions the consumer uses beyond the floor's, each enabled where the device
     /// offers it and the features the consumer needs ([`Device::extensions`]).
@@ -526,6 +528,17 @@ pub struct DeviceOptions {
     /// both. The Vulkan device, its memory types and every other answer are the same.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) two_copies: bool,
+}
+
+#[cfg(feature = "surface-diag")]
+impl DeviceOptions {
+    /// No Metal counterpart: default options with surface diagnostics configured.
+    pub fn with_surface_diagnostics(surface_diagnostics: bool) -> Self {
+        Self {
+            surface_diagnostics,
+            ..Self::default()
+        }
+    }
 }
 
 /// Takes a lock. A panic while another thread held it leaves what it guards usable (a queue, the
@@ -753,13 +766,22 @@ impl Device {
         let max_allocations = properties.properties.limits.max_memory_allocation_count;
         let granularity = properties.properties.limits.buffer_image_granularity;
         let atom = properties.properties.limits.non_coherent_atom_size;
-        let surface_versions = options
-            .surface_diagnostics
-            .then(|| (properties.properties.api_version, properties.properties.driver_version));
-        let mut counters = Counters::new();
-        if surface_versions.is_some() {
-            counters.enable_surface_diagnostics();
-        }
+        let counters = Counters::new();
+        #[cfg(feature = "surface-diag")]
+        let surface_versions = options.surface_diagnostics.then(|| {
+            (
+                properties.properties.api_version,
+                properties.properties.driver_version,
+            )
+        });
+        #[cfg(feature = "surface-diag")]
+        let counters = {
+            let mut counters = counters;
+            if surface_versions.is_some() {
+                counters.enable_surface_diagnostics();
+            }
+            counters
+        };
         let caches = Caches::new(
             options.pipeline_cache_dir.as_deref(),
             (options.pipeline_cache_cap).unwrap_or(cache::DEFAULT_CAP),
@@ -999,6 +1021,7 @@ impl Device {
         lock(&device.shared.threads).submit = Some(submit);
         let complete = spawn("m2v-complete", core, Role::Complete, complete::run)?;
         lock(&device.shared.threads).complete = Some(complete);
+        #[cfg(feature = "surface-diag")]
         if let Some(versions) = surface_versions {
             crate::surface_diag::log_capabilities(
                 core.instance.vk(),
@@ -1167,6 +1190,7 @@ impl Device {
     /// No Metal counterpart: log the current surface diagnostics if enabled at device creation.
     /// Pass false for a cumulative snapshot, or true at process shutdown to emit the final report
     /// once without relying on the last device handle being dropped.
+    #[cfg(feature = "surface-diag")]
     pub fn log_surface_diagnostics(&self, final_report: bool) {
         if let Some(diag) = self.shared.core.counters.surface_diagnostics() {
             diag.report(final_report);
@@ -1914,6 +1938,7 @@ impl Drop for Shared {
 impl Drop for Core {
     fn drop(&mut self) {
         self.wait_idle();
+        #[cfg(feature = "surface-diag")]
         if let Some(diag) = self.counters.surface_diagnostics() {
             diag.report(true);
         }

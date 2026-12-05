@@ -67,6 +67,7 @@ mod staging;
 mod submit;
 mod submit_calls;
 mod surface;
+#[cfg(feature = "surface-diag")]
 mod surface_diag;
 #[cfg(test)]
 mod tests;
