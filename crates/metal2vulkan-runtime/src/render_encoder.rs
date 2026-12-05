@@ -3175,8 +3175,8 @@ impl RenderCommandEncoder {
                 .map_or(&[][..], |(_, bit_draws)| bit_draws.draws());
             for at in 0..bit_draws.len().max(1) {
                 if let (Some(draw), Some((offset, _))) = (bit_draws.get(at), &bits) {
-                    self.recorded.record(device, command, draw.tests, (true, true));
-                    self.references.record(device, command, draw.reference);
+                    self.recorded.record(device, command, building, draw.tests, (true, true));
+                    self.references.record(device, command, building, draw.reference);
                     if at > 0 {
                         let offset = *offset;
                         let bit = draw.bit.to_le_bytes();
@@ -3324,8 +3324,9 @@ impl RenderCommandEncoder {
             building.bias_enabled = None;
             building.bias_factors = None;
             building.blend_constants = None;
-            self.references.last = None;
-            self.dirty |= VIEWPORT | SCISSOR | CULL | FRONT | REFERENCE | BIAS | BLEND;
+            building.stencil_faces = None;
+            building.stencil_references = None;
+            self.dirty |= STENCIL | VIEWPORT | SCISSOR | CULL | FRONT | REFERENCE | BIAS | BLEND;
         }
         // After a draw by bits, the push bytes keep every fragment again, and the next draw
         // records the encoder's tests and reference where they differ from the last draw's.
@@ -3989,17 +3990,17 @@ impl RenderCommandEncoder {
                     }
                 }
             }
-            // Of the tests, the fields that differ from the ones last recorded; every field
-            // before the first draw. A draw whose tests are not dirty copies none of them.
+            let building = self.building.as_mut().expect("an open render encoder");
+            // Each encoder starts dirty. Compare its requested faces and references
+            // against the effective Vulkan values in this command buffer.
             if dirty & (DEPTH | STENCIL) != 0 {
                 let parts = (dirty & DEPTH != 0, dirty & STENCIL != 0);
-                self.recorded.record(device, command, self.tests, parts);
+                self.recorded.record(device, command, building, self.tests, parts);
             }
             if dirty & REFERENCE != 0 {
                 self.references
-                    .record(device, command, self.stencil_reference);
+                    .record(device, command, building, self.stencil_reference);
             }
-            let building = self.building.as_mut().expect("an open render encoder");
             if uses_blend_constants && dirty & BLEND != 0 {
                 let bits = self.blend_color.map(f32::to_bits);
                 if building.blend_constants != Some(bits) {
@@ -4137,8 +4138,9 @@ impl RenderCommandEncoder {
         building.bias_enabled = None;
         building.bias_factors = None;
         building.blend_constants = None;
-        self.references.last = None;
-        self.dirty |= VIEWPORT | SCISSOR | CULL | FRONT | REFERENCE | BIAS | BLEND;
+        building.stencil_faces = None;
+        building.stencil_references = None;
+        self.dirty |= STENCIL | VIEWPORT | SCISSOR | CULL | FRONT | REFERENCE | BIAS | BLEND;
         let recorded = record(building, core);
         // SAFETY: the command buffer records outside any rendering and keeps each attachment's
         // texture until it retires; each attachment stays in the layout the pass renders it in,
@@ -4322,13 +4324,14 @@ impl RenderCommandEncoder {
 
 #[derive(Default)]
 struct RecordedTests {
-    last: Option<Tests>,
+    depth: Option<(bool, bool, vk::CompareOp)>,
+    stencil_enabled: Option<bool>,
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     commands: [usize; 3],
 }
 
 impl RecordedTests {
-    /// Record the changed fields, including both faces before the first draw.
+    /// Record the changed fields, establishing both faces when the segment cache is empty.
     ///
     /// # Safety
     ///
@@ -4337,30 +4340,32 @@ impl RecordedTests {
         &mut self,
         device: &ash::Device,
         command: vk::CommandBuffer,
+        building: &mut Building,
         t: Tests,
         (depth, stencil): (bool, bool),
     ) {
-        let was = self.last.replace(t);
         // SAFETY: by the caller.
         unsafe {
             if depth {
-                if was.is_none_or(|w| w.depth_test != t.depth_test) {
+                let was = self.depth.replace(t.depth());
+                if was.is_none_or(|w| w.0 != t.depth_test) {
                     device.cmd_set_depth_test_enable(command, t.depth_test);
                 }
-                if was.is_none_or(|w| w.depth_write != t.depth_write) {
+                if was.is_none_or(|w| w.1 != t.depth_write) {
                     device.cmd_set_depth_write_enable(command, t.depth_write);
                 }
-                if was.is_none_or(|w| w.depth_compare != t.depth_compare) {
+                if was.is_none_or(|w| w.2 != t.depth_compare) {
                     device.cmd_set_depth_compare_op(command, t.depth_compare);
                 }
             }
             if stencil {
-                if was.is_none_or(|w| w.stencil != t.stencil) {
+                if self.stencil_enabled.replace(t.stencil) != Some(t.stencil) {
                     device.cmd_set_stencil_test_enable(command, t.stencil);
                 }
+                let old_faces = building.stencil_faces.replace(t.faces);
                 stencil_faces(
                     t.faces,
-                    was,
+                    old_faces,
                     |f| (f.fail, f.pass, f.depth_fail, f.compare),
                     |face, (fail, pass, depth_fail, compare)| {
                         device.cmd_set_stencil_op(command, face, fail, pass, depth_fail, compare);
@@ -4372,7 +4377,7 @@ impl RecordedTests {
                 );
                 stencil_faces(
                     t.faces,
-                    was,
+                    old_faces,
                     |f| f.compare_mask,
                     |face, mask| {
                         device.cmd_set_stencil_compare_mask(command, face, mask);
@@ -4384,7 +4389,7 @@ impl RecordedTests {
                 );
                 stencil_faces(
                     t.faces,
-                    was,
+                    old_faces,
                     |f| f.write_mask,
                     |face, mask| {
                         device.cmd_set_stencil_write_mask(command, face, mask);
@@ -4402,13 +4407,13 @@ impl RecordedTests {
 /// Combine equal changes to one field while preserving independent face updates.
 fn stencil_faces<T: Eq + Copy>(
     faces: [Face; 2],
-    old: Option<Tests>,
+    old: Option<[Face; 2]>,
     field: impl Fn(Face) -> T,
     mut set: impl FnMut(vk::StencilFaceFlags, T),
 ) {
     let [front, back] = faces.map(&field);
-    let front_changed = old.is_none_or(|was| field(was.faces[0]) != front);
-    let back_changed = old.is_none_or(|was| field(was.faces[1]) != back);
+    let front_changed = old.is_none_or(|was| field(was[0]) != front);
+    let back_changed = old.is_none_or(|was| field(was[1]) != back);
     let f = vk::StencilFaceFlags::FRONT;
     let b = vk::StencilFaceFlags::BACK;
     if front_changed && back_changed && front == back {
@@ -4423,10 +4428,9 @@ fn stencil_faces<T: Eq + Copy>(
     }
 }
 
-/// The stencil reference recorded for each face in this rendering, including draws by bits.
+/// Records references and counts this encoder's Vulkan commands in device tests.
 #[derive(Default)]
 struct RecordedReferences {
-    last: Option<[u32; 2]>,
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     commands: usize,
 }
@@ -4435,8 +4439,14 @@ impl RecordedReferences {
     /// # Safety
     ///
     /// As [`RecordedTests::record`].
-    unsafe fn record(&mut self, device: &ash::Device, command: vk::CommandBuffer, pair: [u32; 2]) {
-        let old = self.last.replace(pair);
+    unsafe fn record(
+        &mut self,
+        device: &ash::Device,
+        command: vk::CommandBuffer,
+        building: &mut Building,
+        pair: [u32; 2],
+    ) {
+        let old = building.stencil_references.replace(pair);
         if old == Some(pair) {
             return;
         }

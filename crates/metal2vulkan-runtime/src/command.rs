@@ -283,6 +283,9 @@ pub(crate) struct Building {
     pub(crate) bias_factors: Option<[u32; 3]>,
     /// Bit patterns of the dynamic blend constants last established in this segment.
     pub(crate) blend_constants: Option<[u32; 4]>,
+    /// Effective stencil face state and reference values last recorded in this segment.
+    pub(crate) stencil_faces: Option<[crate::depth_stencil::Face; 2]>,
+    pub(crate) stencil_references: Option<[u32; 2]>,
     /// Primitive topology and restart enable last recorded in this segment.
     pub(crate) assembly: Option<(vk::PrimitiveTopology, bool)>,
     /// Index buffer, resolved byte offset and type last bound in this segment's command buffer.
@@ -548,6 +551,8 @@ impl CommandBuffer {
                         bias_enabled: None,
                         bias_factors: None,
                         blend_constants: None,
+                        stencil_faces: None,
+                        stencil_references: None,
                         index_binding: None,
                         vertex: Vec::new(),
                         tally: Tally::default(),
@@ -1189,6 +1194,8 @@ impl Building {
         self.bias_enabled = None;
         self.bias_factors = None;
         self.blend_constants = None;
+        self.stencil_faces = None;
+        self.stencil_references = None;
         self.index_binding = None;
         self.vertex.clear();
         Ok(command)

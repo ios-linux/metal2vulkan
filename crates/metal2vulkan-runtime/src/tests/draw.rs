@@ -2389,6 +2389,92 @@ pub(crate) mod on_device {
         });
     }
 
+    #[cfg(all(feature = "experimental-gpu-tests", m2v_cpu_icd))]
+    #[test]
+    fn every_device_reuses_stencil_across_render_passes() {
+        let library = examples().expect("the runtime examples fixture");
+        let mut d = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        d.stencil_format = Some(PixelFormat::Stencil8);
+        each_device("cross_pass_stencil", |name, _, device| {
+            let pipeline = state(name, &device, &d);
+            let mut buffers = Buffers::new(&device);
+            let (positions, colors) = vertices(&device, &mut buffers);
+            let queue = device.new_command_queue(2).expect("a queue");
+            let render = |fresh: bool| {
+                let color = target(
+                    &device,
+                    PixelFormat::RGBA8Unorm,
+                    TextureUsage::RENDER_TARGET,
+                );
+                let stencil = target(&device, PixelFormat::Stencil8, TextureUsage::RENDER_TARGET);
+                let mut pass = pass(&color, Some(&stencil));
+                pass.color_attachments[0].store_action = crate::StoreAction::Store;
+                pass.stencil_attachment.load_action = crate::LoadAction::Clear;
+                let cb = queue.command_buffer().expect("a command buffer");
+                let event = device.new_event().expect("an event");
+                let mut total = [0usize; 4];
+                for x in 0..SIDE {
+                    if x > 0 && (fresh || x == 4) {
+                        cb.encode_signal_event(&event, u64::from(x)).unwrap();
+                    }
+                    let mut desc = DepthStencilDescriptor::default();
+                    for face in [&mut desc.front_face_stencil, &mut desc.back_face_stencil] {
+                        face.stencil_compare_function = if x < 5 {
+                            CompareFunction::Equal
+                        } else {
+                            CompareFunction::Never
+                        };
+                        face.read_mask = u32::from(x < 3);
+                        face.write_mask = u32::from(x < 5);
+                    }
+                    let tests = device.new_depth_stencil_state(&desc);
+                    let mut encoder = cb.render_command_encoder(&pass).expect("a render encoder");
+                    encoder.set_render_pipeline_state(&pipeline).unwrap();
+                    encoder.set_depth_stencil_state(Some(&tests)).unwrap();
+                    encoder.set_stencil_reference_value(u32::from(x >= 2));
+                    encoder.set_vertex_buffer(Some(&positions), 0, 0).unwrap();
+                    encoder.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
+                    encoder.set_scissor_rect(ScissorRect {
+                        x: u64::from(x),
+                        y: 0,
+                        width: 1,
+                        height: u64::from(SIDE),
+                    });
+                    encoder
+                        .draw_primitives(PrimitiveType::Triangle, 6, 3, 1, 0)
+                        .unwrap();
+                    let [op, compare, write] = encoder.stencil_face_commands();
+                    let counts = [op, compare, write, encoder.reference_commands()];
+                    let expected = match x {
+                        _ if fresh => [1; 4],
+                        0 | 4 => [1; 4],
+                        2 => [0, 0, 0, 1],
+                        3 => [0, 1, 0, 0],
+                        5 => [1, 0, 1, 0],
+                        _ => [0; 4],
+                    };
+                    assert_eq!(counts, expected, "{name}: column {x}, fresh={fresh}");
+                    for (sum, count) in total.iter_mut().zip(counts) {
+                        *sum += count;
+                    }
+                    encoder.end_encoding();
+                    pass.color_attachments[0].load_action = crate::LoadAction::Load;
+                }
+                run(name, &cb);
+                (total, read(&color, 4))
+            };
+            let (before, reference) = render(true);
+            let (after, pixels) = render(false);
+            assert_eq!((before, after), ([8; 4], [3; 4]), "{name}: stencil commands");
+            assert_eq!(pixels, reference, "{name}: RGBA against fresh segments");
+            let expected = texels(|x, _| match x {
+                0 | 1 | 3 | 4 => WHITE,
+                _ => BLACK,
+            });
+            assert_eq!(pixels, expected, "{name}: RGBA bytes");
+        });
+    }
+
     /// A color-masked draw writes stencil on front faces only. A white draw then tests
     /// the low bit in even columns and compares with a zero mask in odd columns.
     #[test]
@@ -2469,7 +2555,7 @@ pub(crate) mod on_device {
                         let n = 2 * x as usize + step + 1;
                         assert_eq!(
                             encoder.stencil_face_commands(),
-                            [n, n, n + 1],
+                            [n, n, n + usize::from(y == 0)],
                             "{name}: ({x}, {y}), step {step}"
                         );
                     }
