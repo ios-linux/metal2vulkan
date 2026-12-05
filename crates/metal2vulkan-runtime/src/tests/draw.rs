@@ -4006,6 +4006,7 @@ define <4 x float> @fragment(<4 x float> %rgba) {
                     draw(encoder.set_render_pipeline_state(&pipelines[usize::from(second)]));
                     if x == 5 {
                         draw(encoder.set_vertex_buffer_offset(48, 9));
+                        draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 0, 1, 0));
                     } else if x == 6 {
                         draw(encoder.set_vertex_buffer(Some(&top_a), 0, 0));
                         draw(encoder.set_vertex_buffer_offset(0, 9));
@@ -4037,6 +4038,8 @@ define <4 x float> @fragment(<4 x float> %rgba) {
                         let viewport_count = [1, 1, 1, 2, 3, 4, 4, 5][x];
                         assert_eq!(encoder.clip_commands, [viewport_count, x + 1], "{name}: ({x}, {y})");
                     }
+                    let checks = [3, 3, 6, 6, 9, 12, 15, 18][x];
+                    assert_eq!(encoder.vertex_checks, checks, "{name}: ({x}, {y})");
                     assert_eq!(encoder.vertex_binds, count, "{name}: ({x}, {y})");
                 }
                 encoder.end_encoding();

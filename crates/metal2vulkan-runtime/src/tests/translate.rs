@@ -2966,8 +2966,9 @@ attributes #1 = { convergent nounwind willreturn }
     #[test]
     #[ignore = "the second process of every_device_shares_the_cache_directory_with_a_second_process"]
     fn second_process_on_a_cache_directory() {
-        let dir = PathBuf::from(std::env::var_os("M2V_TEST_CACHE_DIR").expect("the directory"));
-        let wanted = std::env::var("M2V_TEST_DEVICE").expect("the device");
+        let dir = crate::tests::environment::os_value("M2V_TEST_CACHE_DIR").expect("the directory");
+        let dir = PathBuf::from(dir);
+        let wanted = crate::tests::environment::value("M2V_TEST_DEVICE").expect("the device");
         let (Some(tiled), Some(own)) = (
             descriptor("a1_bool_from_float"),
             descriptor("a1_sign_and_division"),

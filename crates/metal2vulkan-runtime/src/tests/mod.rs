@@ -39,6 +39,8 @@ mod dma_bufs;
 pub(crate) mod draw;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod event_values;
+#[path = "../../test-support/environment.rs"]
+mod environment;
 mod export;
 mod exported_overs;
 mod fault;
@@ -179,7 +181,7 @@ mod whole_copy_in;
 /// sources (cargo and nextest set it for each test, and an archive run elsewhere remaps it to the
 /// workspace it runs in), else the directory the tests were built in.
 pub(crate) fn crate_dir() -> std::path::PathBuf {
-    std::env::var_os("CARGO_MANIFEST_DIR")
+    crate::tests::environment::os_value("CARGO_MANIFEST_DIR")
         .map(std::path::PathBuf::from)
         .filter(|dir| dir.join("src").join("lib.rs").is_file())
         .unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into())

@@ -359,7 +359,7 @@ const EXIT_DIR: &str = "M2V_RT_STORE_EXIT_DIR";
 #[test]
 #[ignore = "a child of the exit-in-a-removal test"]
 fn store_exit_child() {
-    let Some(dir) = std::env::var_os(EXIT_DIR) else {
+    let Some(dir) = crate::tests::environment::os_value(EXIT_DIR) else {
         return;
     };
     let store = Store::open(
@@ -1041,7 +1041,7 @@ fn stress(store: &Arc<Store>, seed: u64, rounds: usize) -> usize {
 #[test]
 #[ignore = "a child of the multi-process stress"]
 fn store_stress_child() {
-    let Some(dir) = std::env::var_os(STRESS_DIR) else {
+    let Some(dir) = crate::tests::environment::os_value(STRESS_DIR) else {
         return;
     };
     let store = Store::open(

@@ -63,7 +63,7 @@ pub(crate) const UNVALIDATED: &str = "METAL2VULKAN_TEST_UNVALIDATED";
 
 /// Whether this process runs its device tests without the layer ([`UNVALIDATED`]).
 pub(crate) fn unvalidated() -> bool {
-    std::env::var_os(UNVALIDATED).is_some_and(|value| value == "1")
+    crate::tests::environment::os_value(UNVALIDATED).is_some_and(|value| value == "1")
 }
 
 /// Readies this process's device tests, once, before its first Vulkan call: enables the layer
@@ -160,7 +160,7 @@ pub(crate) fn direct_driver() -> Option<ash::vk::PFN_vkGetInstanceProcAddr> {
     static DRIVER: std::sync::OnceLock<Option<ash::vk::PFN_vkGetInstanceProcAddr>> =
         std::sync::OnceLock::new();
     *DRIVER.get_or_init(|| {
-        let path = std::env::var_os("M2V_DIRECT_DRIVER")?;
+        let path = crate::tests::environment::os_value("M2V_DIRECT_DRIVER")?;
         Some(load_driver(&PathBuf::from(path)))
     })
 }
@@ -403,7 +403,7 @@ mod on_device {
     /// tool each device lists. Without its variable, it does nothing.
     #[test]
     fn unvalidated_child() {
-        if std::env::var_os(UNVALIDATED_CHILD).is_some() {
+        if crate::tests::environment::os_value(UNVALIDATED_CHILD).is_some() {
             drop(instance(&[]));
         }
     }

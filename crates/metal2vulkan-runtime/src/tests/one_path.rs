@@ -119,7 +119,7 @@ fn the_scan_finds_each_forbidden_form() {
         ("if vendor == 0x10DEu32 {", "vendor literal `0x10de`"),
         ("let intel = 0x80_86;", "vendor literal `0x8086`"),
         (
-            "let x = std::env::var(\"X\");",
+            "let x = env::var(\"X\");",
             "environment read `env::var`",
         ),
         ("pub enum SubmitPolicy {", "policy type `SubmitPolicy`"),

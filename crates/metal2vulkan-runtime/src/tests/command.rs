@@ -4586,7 +4586,7 @@ pub(crate) mod on_device {
     /// it does nothing.
     #[test]
     fn teardown_child() {
-        let Ok(shape) = std::env::var(TEARDOWN_CHILD) else {
+        let Ok(shape) = crate::tests::environment::value(TEARDOWN_CHILD) else {
             return;
         };
         let instance = crate::tests::validation::bare(&[]);
@@ -4625,7 +4625,7 @@ pub(crate) mod on_device {
     /// default).
     #[test]
     fn every_device_ends_its_teardown_before_the_process_exits() {
-        let runs: usize = std::env::var("M2V_TEARDOWN_RUNS")
+        let runs: usize = crate::tests::environment::value("M2V_TEARDOWN_RUNS")
             .ok()
             .and_then(|runs| runs.parse().ok())
             .unwrap_or(16);

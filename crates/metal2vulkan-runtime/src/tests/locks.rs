@@ -41,7 +41,7 @@ impl Locks {
     /// test `test`, of the matrix's record `lock_budget/<key>`, prints as not counted. Opened
     /// before the test makes its instance, so the runtime's and the driver's threads count.
     pub(crate) fn open(test: &str, key: &str) -> Option<Locks> {
-        let Ok(name) = std::env::var(EVENT) else {
+        let Ok(name) = crate::tests::environment::value(EVENT) else {
             println!("LOCKS {test}: not counted, the node names no {EVENT}");
             println!("M2V-MATRIX uncounted lock_budget/{key}");
             return None;

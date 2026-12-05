@@ -270,6 +270,8 @@ struct Facts {
     held: bool,
     /// The fixed-function vertex buffers the vertex descriptor reads: binding, buffer, offset.
     vertex: Vec<(u32, vk::Buffer, u64)>,
+    /// This encoder has checked the current vertex tuples against the recording.
+    vertex_checked: bool,
     /// A texture the draw reads is of an image the pass renders, or the fragment function reads
     /// a colour attachment (`Draws::fetched`).
     attachments: bool,
@@ -289,6 +291,15 @@ struct Facts {
 }
 
 impl Facts {
+    /// Called only at the vertex bind loop, after validation and zero-count exits.
+    fn vertex_to_check(&mut self) -> &[(u32, vk::Buffer, u64)] {
+        if self.vertex_checked {
+            return &[];
+        }
+        self.vertex_checked = true;
+        &self.vertex
+    }
+
     /// The facts of a draw of `draws` with `tables` bound in `pass`, but the alignments, which the
     /// draw checks after its attachment reads, and the encoder's `use_resource` declarations
     /// `declared`.
@@ -304,6 +315,7 @@ impl Facts {
         pass: &Pass,
         declared: &Declarations,
     ) -> Result<(), Error> {
+        self.vertex_checked = false;
         self.vertex.clear();
         for &(binding, index) in &draws.bindings {
             let (buffer, offset) = match tables[VERTEX].buffers.get(index as usize) {
@@ -817,6 +829,9 @@ pub struct RenderCommandEncoder {
     /// Vertex buffer bind commands emitted by this encoder.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) vertex_binds: usize,
+    /// Calls into the command buffer's vertex-binding lookup.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) vertex_checks: usize,
     /// Index buffer bind commands emitted by this encoder.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) index_binds: usize,
@@ -932,6 +947,8 @@ impl CommandBuffer {
                     facing_commands: [0; 2],
                     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
                     vertex_binds: 0,
+                    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                    vertex_checks: 0,
                     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
                     index_binds: 0,
                     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd), feature = "experimental-gpu-tests"))]
@@ -2818,6 +2835,7 @@ impl RenderCommandEncoder {
         };
         let index_buffer = index.map(|(buffer, ..)| buffer);
         if self.dirty_offsets != [0; 2] {
+            self.facts.vertex_checked = false;
             let updated = self.facts.held
                 && self.push_filled
                 && matches!(call, Call::Direct { .. } | Call::Indexed { .. })
@@ -3130,10 +3148,16 @@ impl RenderCommandEncoder {
         unsafe {
             let mut changed = self
                 .facts
-                .vertex
+                .vertex_to_check()
                 .iter()
                 .copied()
-                .filter(|&(slot, buffer, offset)| building.vertex_needed(slot, buffer, offset))
+                .filter(|&(slot, buffer, offset)| {
+                    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                    {
+                        self.vertex_checks += 1;
+                    }
+                    building.vertex_needed(slot, buffer, offset)
+                })
                 .peekable();
             while let Some((first, buffer, offset)) = changed.next() {
                 // Batch adjacent changes only. A gap retains the binding already recorded there.

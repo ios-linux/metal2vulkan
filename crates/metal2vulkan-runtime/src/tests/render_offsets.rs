@@ -48,6 +48,17 @@ fn indexes_offset_uses_by_stage_and_slot() {
     assert_eq!(offset, 32);
 }
 
+#[test]
+fn stable_vertex_bindings_skip_the_recording_lookup() {
+    let mut facts = super::Facts::default();
+    facts.vertex.push((0, ash::vk::Buffer::null(), 16));
+    let mut checks = 0;
+    for _ in 0..100 {
+        checks += facts.vertex_to_check().len();
+    }
+    assert_eq!(checks, 1);
+}
+
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use super::super::{fill_push, RenderCommandEncoder};
