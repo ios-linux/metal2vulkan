@@ -2895,6 +2895,145 @@ pub(crate) mod on_device {
         });
     }
 
+    #[cfg(all(feature = "experimental-gpu-tests", m2v_cpu_icd))]
+    #[test]
+    fn unpublished_iosurface_sample_and_render_match_staging() {
+        use crate::tests::import::on_device::{free, host_memory, releasing, wait_until};
+        use std::sync::atomic::Ordering;
+
+        let library = examples().expect("llvm-as for the lavapipe qualification");
+        let format = PixelFormat::RGBA8Unorm;
+        each_device("unpublished IOSurface", |name, _, device| {
+            let alignment = device.core().imports.host.as_ref().expect("host import").1;
+            let first = IndexClass::Texture.range().start;
+            device
+                .grant_indices(IndexClass::Texture, first, 1)
+                .expect("texture index");
+            device
+                .grant_indices(IndexClass::Sampler, CONSTEXPR, 1)
+                .expect("sampler index");
+            let sampled = device
+                .new_render_pipeline_state(
+                    &descriptor(&library, "sampled_fragment", format),
+                    |_| Ok(vec![CONSTEXPR]),
+                )
+                .expect("sample pipeline");
+            let colored = state(
+                name,
+                &device,
+                &descriptor(&library, "colored_fragment", format),
+            );
+            let mut buffers = Buffers::new(&device);
+            let (positions, colors) = vertices(&device, &mut buffers);
+            let queue = device.new_command_queue(4).expect("queue");
+            let output = target(&device, format, TextureUsage::RENDER_TARGET);
+            const WIDTH: u32 = 64;
+            let mut d = TextureDescriptor::new(TextureType::Type2D, format, WIDTH, SIDE);
+            d.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
+            let expected = |x: u32, y: u32| [(x * 31) as u8, (y * 29) as u8, 137, 255];
+            let sampled_bytes: Vec<_> = (0..SIDE)
+                .flat_map(|y| (0..SIDE).flat_map(move |x| expected(x, y)))
+                .collect();
+            for direct in [true, false] {
+                let row = u64::from(WIDTH * 4);
+                let pitch = row + if direct { 0 } else { 4 };
+                let len = (pitch * u64::from(SIDE)).next_multiple_of(alignment);
+                let (pointer, mapping) = host_memory(len, alignment);
+                let (release, released) = releasing();
+                // SAFETY: the test owns this mapping until the release callback.
+                let (block, _) = unsafe { device.import_host_memory(pointer, len, release) }
+                    .expect("host import");
+                let backing = device.new_buffer(block.id, 0, len, None).expect("buffer");
+                let before = device.counters().metrics();
+                // SAFETY: no other client or submission has accessed this allocation.
+                let plane =
+                    unsafe { backing.new_unpublished_surface_texture(&d, Some(first), pitch) }
+                        .expect("surface plane");
+                assert_eq!(plane.copied_over().is_none(), direct);
+                let mut bytes = vec![0xa5; len as usize];
+                for y in 0..SIDE {
+                    for x in 0..WIDTH {
+                        let at = (u64::from(y) * pitch + u64::from(x * 4)) as usize;
+                        bytes[at..at + 4].copy_from_slice(&expected(x / (WIDTH / SIDE), y));
+                    }
+                }
+                // SAFETY: construction completed the direct image's initial transition.
+                unsafe {
+                    pointer
+                        .as_ptr()
+                        .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len())
+                };
+                let cb = queue.command_buffer().expect("command buffer");
+                for (target, pipeline, start) in [(&output, &sampled, 3), (&plane, &colored, 0)] {
+                    let mut render = pass(target, None);
+                    render.color_attachments[0].store_action = crate::StoreAction::Store;
+                    let mut encoder = cb.render_command_encoder(&render).expect("render");
+                    encoder
+                        .set_render_pipeline_state(pipeline)
+                        .expect("pipeline");
+                    encoder
+                        .set_vertex_buffer(Some(&positions), 0, 0)
+                        .expect("positions");
+                    encoder
+                        .set_vertex_buffer(Some(&colors), 0, 1)
+                        .expect("colors");
+                    if start == 3 {
+                        encoder
+                            .set_fragment_texture(Some(&plane), 0)
+                            .expect("sampled plane");
+                    }
+                    encoder
+                        .draw_primitives(PrimitiveType::Triangle, start, 3, 1, 0)
+                        .expect("draw");
+                    encoder.end_encoding();
+                }
+                run(name, &cb);
+                let after = device.counters().metrics();
+                assert_eq!(
+                    after.fresh_host_textures - before.fresh_host_textures,
+                    u64::from(direct)
+                );
+                assert_eq!(
+                    after.unpublished_textures_staged - before.unpublished_textures_staged,
+                    u64::from(!direct)
+                );
+                assert_eq!(
+                    after.over_copies_imported_in - before.over_copies_imported_in,
+                    u64::from(!direct)
+                );
+                assert_eq!(
+                    after.over_copies_imported_out - before.over_copies_imported_out,
+                    u64::from(!direct)
+                );
+                let copied_bytes = row * u64::from(SIDE) * u64::from(!direct);
+                assert_eq!(
+                    after.over_copy_bytes_imported_in - before.over_copy_bytes_imported_in,
+                    copied_bytes
+                );
+                assert_eq!(
+                    after.over_copy_bytes_imported_out - before.over_copy_bytes_imported_out,
+                    copied_bytes
+                );
+                assert_eq!(read(&output, 4), sampled_bytes, "fragment sample");
+                for y in 0..SIDE {
+                    let at = (u64::from(y) * pitch) as usize;
+                    let pixel = rgba8(if y < SIDE / 2 { GREEN } else { BLACK });
+                    for texel in bytes[at..at + row as usize].chunks_exact_mut(4) {
+                        texel.copy_from_slice(&pixel);
+                    }
+                }
+                // SAFETY: the queue completed, and every mapped byte was initialized.
+                let result = unsafe { std::slice::from_raw_parts(pointer.as_ptr(), len as usize) };
+                assert_eq!(result, bytes, "rendered rows and untouched padding");
+                drop((cb, plane, backing, block));
+                wait_until(&device, "release host import", || {
+                    released.load(Ordering::SeqCst)
+                });
+                free(mapping);
+            }
+        });
+    }
+
     /// A fragment function that reads the texture `t`, which the boolean constant 0 gates, at
     /// (0, 0) on its one path, and returns the texel plus (0, 1, 0, 0).
     pub(crate) const ABSENT_READ: &str = r#"target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"

@@ -1002,6 +1002,19 @@ impl Image {
             // one alone would leave undefined "the contents of any portion of another resource
             // which aliases memory that is bound to" it.
             let Some((buffer, offset, size)) = self.foreign else {
+                let first = if self.first == vk::ImageLayout::UNDEFINED
+                    && matches!(self._under, Some(Under::Buffer { .. }))
+                {
+                    first
+                        .dst_stage_mask(
+                            vk::PipelineStageFlags2::ALL_COMMANDS | vk::PipelineStageFlags2::HOST,
+                        )
+                        .dst_access_mask(
+                            every | vk::AccessFlags2::HOST_WRITE | vk::AccessFlags2::HOST_READ,
+                        )
+                } else {
+                    first
+                };
                 return Some(Homing {
                     first,
                     buffer: None,
@@ -1072,7 +1085,7 @@ impl Image {
     /// that it and the buffer are aliases that interpret their bytes alike (Vulkan's memory
     /// aliasing); `transfer` for any other image.
     pub(crate) fn copy_layout(&self, transfer: vk::ImageLayout) -> vk::ImageLayout {
-        let in_place = self.first == vk::ImageLayout::PREINITIALIZED || self.foreign.is_some();
+        let in_place = matches!(self._under, Some(Under::Buffer { .. })) || self.foreign.is_some();
         match in_place || self.surface() {
             true => self.home,
             false => transfer,
@@ -1778,6 +1791,7 @@ impl Device {
         };
         // Over a buffer in place, the memory its image lies in (`check_over`).
         let mut laid = None;
+        let fresh = matches!(source, Source::Over(_, _, _, true));
         let (named, first, home) = match &source {
             Source::Plain | Source::Heap(..) => (None, vk::ImageLayout::UNDEFINED, plan.home()),
             Source::Managed(bytes, places) => {
@@ -1789,9 +1803,16 @@ impl Device {
                 };
                 (Some(named), vk::ImageLayout::UNDEFINED, plan.home())
             }
-            Source::Over(buffer, offset, bytes_per_row) => {
-                let checked =
-                    check_over(core, &d, &shape, &mut plan, buffer, *offset, *bytes_per_row)?;
+            Source::Over(buffer, offset, bytes_per_row, fresh) => {
+                let checked = check_over(
+                    core,
+                    &d,
+                    &shape,
+                    &mut plan,
+                    buffer,
+                    (*offset, *bytes_per_row),
+                    *fresh,
+                )?;
                 laid = checked.ok();
                 let named = Named {
                     buffer: Arc::clone(buffer.object()),
@@ -1837,7 +1858,7 @@ impl Device {
             {
                 (Bind::Pooled, None)
             }
-            Source::Over(buffer, offset, bytes_per_row) => {
+            Source::Over(buffer, offset, bytes_per_row, _) => {
                 // The bytes shaders reach: a Managed buffer's device copy, where it has one.
                 let (memory, class, at) = match buffer.held() {
                     (_, Some(copy)) => (copy.memory(), MemoryClass::Private, copy.offset()),
@@ -1864,6 +1885,11 @@ impl Device {
                         let handle = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
                         (memory_type, Some(handle), modifier)
                     }
+                    Some(Laid::FreshHost(memory_type)) => (
+                        memory_type,
+                        Some(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT),
+                        false,
+                    ),
                     _ => {
                         first = vk::ImageLayout::PREINITIALIZED;
                         (core.memory_type(class), None, false)
@@ -1956,7 +1982,7 @@ impl Device {
         });
         // In place in the runtime's own memory with no attachment usage, where the plan's optimal
         // image takes it, a pass resolves into such an image and copies it into the bytes.
-        let own = laid_over && matches!(laid, Some(Laid::Own));
+        let own = laid_over && matches!(laid, Some(Laid::Own | Laid::FreshHost(_)));
         let resolving = (own && !resolved && plan.resolves).then(|| {
             Box::new(Resolving {
                 made: (d, shape, plan.resolved()),
@@ -2068,6 +2094,13 @@ impl Device {
         };
         if !unmoved {
             core.work.home(core, texture.inner.imaged())?;
+        }
+        if laid_over && matches!(laid, Some(Laid::FreshHost(_))) {
+            // Finish the only discarding layout transition before publishing the host pages.
+            core.done.wait(core, core.work.flush())?;
+            core.counters.count(Metric::FreshHostTextures);
+        } else if fresh && !laid_over {
+            core.counters.count(Metric::UnpublishedTexturesStaged);
         }
         // Over a Managed buffer's device copy, its buffer keeps what Metal's Managed events owe it
         // (`crate::over::ManagedOvers`), once the move to its home layout goes ahead of every
@@ -2423,8 +2456,8 @@ fn check_over(
     shape: &Shape,
     plan: &mut Plan,
     buffer: &Buffer,
-    offset: u64,
-    bytes_per_row: u64,
+    (offset, bytes_per_row): (u64, u64),
+    fresh: bool,
 ) -> Result<Result<Laid, OverCause>, Error> {
     let gap = || {
         Error::Unsupported(Gap::TextureOverBuffer {
@@ -2477,6 +2510,22 @@ fn check_over(
             memory_type,
             modifier: false,
         },
+        (
+            None,
+            Some(Own::Import {
+                handle: ImportHandle::HostMemory,
+                memory_type,
+            }),
+        ) if fresh
+            && offset == 0
+            && buffer.offset() == 0
+            && buffer.length() == block.memory.len =>
+        {
+            if bytes_per_row != row {
+                return Ok(Err(OverCause::Pitch));
+            }
+            Laid::FreshHost(memory_type)
+        }
         (None, Some(own)) => return Ok(Err(memory_cause(own))),
     };
     let spilled = copy.is_none() && block.memory.spilled();
@@ -2520,16 +2569,22 @@ fn check_over(
     // usage where the plan resolves, its tiling's features hold the attachment and the query
     // makes the image with it; else it is made without it, and stays in place.
     let attached = linear.contains(vk::FormatFeatureFlags2::COLOR_ATTACHMENT);
-    if !spilled && extent && features && plan.resolves && attached && matches!(laid, Laid::Own) {
+    if !spilled
+        && extent
+        && features
+        && plan.resolves
+        && attached
+        && matches!(laid, Laid::Own | Laid::FreshHost(_))
+    {
         plan.linear_resolves = true;
-        plan.linear_resolves = fits(linear_extent(core, shape, plan, None));
+        plan.linear_resolves = fits(linear_extent(core, shape, plan, laid.handle()));
     }
     let laid = match laid {
         Laid::DmaBuf { memory_type, .. } => Laid::DmaBuf {
             memory_type,
             modifier: modifier.get(),
         },
-        Laid::Own => Laid::Own,
+        other => other,
     };
     // In place, its linear image takes the sampled and feedback usages where draws read it as an
     // attachment of its own pass, the device has the attachment feedback loop, its tiling's
@@ -2546,7 +2601,7 @@ fn check_over(
         // A dma-buf's linear image is asked of its external query for the handle.
         Err(match laid {
             Laid::DmaBuf { .. } => OverCause::DmaBuf,
-            Laid::Own => OverCause::Linear,
+            Laid::Own | Laid::FreshHost(_) => OverCause::Linear,
         })
     } else if !features {
         Err(OverCause::LinearFeatures)
@@ -2580,6 +2635,8 @@ enum Laid {
     /// A block of the runtime's own, or a Managed buffer's device copy: the image is made
     /// preinitialized, and its move home keeps the bytes.
     Own,
+    /// An unpublished host import whose first transition may discard its bytes.
+    FreshHost(u32),
     /// A dma-buf's one import (`Device::import_dma_buf`, on Unix), in its memory type: the image
     /// is made for the dma-buf, undefined, and its move home acquires the bytes from the foreign
     /// queue family, from the general layout ([`Image::homing`]). x86Sim: `modifier`, made of
@@ -2592,6 +2649,7 @@ impl Laid {
     fn handle(self) -> Option<vk::ExternalMemoryHandleTypeFlags> {
         match self {
             Laid::Own => None,
+            Laid::FreshHost(_) => Some(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT),
             Laid::DmaBuf { .. } => Some(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT),
         }
     }
@@ -3633,7 +3691,7 @@ enum Source<'a> {
     /// A block, a heap's range of it, and the texture's offset in the heap.
     Heap(Arc<Block>, HeapRange, u64),
     /// A buffer, the texture's offset in it and its rows' pitch.
-    Over(&'a Buffer, u64, u64),
+    Over(&'a Buffer, u64, u64, bool),
 }
 
 /// Where [`make`] binds the image.
@@ -4396,6 +4454,7 @@ impl TextureInner {
     fn writes_whole(&self, placed: &Placed, aspect: vk::ImageAspectFlags) -> bool {
         let image = self.imaged();
         let own = image.first == vk::ImageLayout::UNDEFINED
+            && !matches!(image._under, Some(Under::Buffer { .. }))
             && !image.surface()
             && image.foreign.is_none();
         let Some(level) = placed.level.checked_sub(self.base()[0]) else {
@@ -6678,7 +6737,34 @@ impl Buffer {
         offset: u64,
         bytes_per_row: u64,
     ) -> Result<Texture, Error> {
-        self.texture_over(descriptor, Reach::Index(index), offset, bytes_per_row)
+        self.texture_over(
+            descriptor,
+            Reach::Index(index),
+            offset,
+            bytes_per_row,
+            false,
+        )
+    }
+
+    /// Makes a Metal buffer-backed texture for a newly allocated IOSurface before publication.
+    /// A whole coherent host import with matching tight linear rows can share its pages with
+    /// the image. Returns after the initial layout transition on that path. Other layouts use
+    /// the same representation as [`Buffer::new_texture`].
+    ///
+    /// # Safety
+    ///
+    /// The caller exclusively owns the entire allocation. Its contents may be discarded.
+    /// Initialize all observable bytes after return and before publishing any CPU alias.
+    /// Keep one image per allocation, using views for other texture identities. Serialize CPU
+    /// accesses against GPU completion and finish CPU writes before the next submission.
+    pub unsafe fn new_unpublished_surface_texture(
+        &self,
+        descriptor: &TextureDescriptor,
+        index: Option<u32>,
+        bytes_per_row: u64,
+    ) -> Result<Texture, Error> {
+        crate::command::not_in_scheduled_handler()?;
+        self.texture_over(descriptor, Reach::Index(index), 0, bytes_per_row, true)
     }
 
     /// A surface plane's texture over this buffer, as [`Buffer::new_texture`] makes it, but that
@@ -6695,7 +6781,7 @@ impl Buffer {
             Some(_) => Reach::Index(index),
             None => Reach::Views,
         };
-        self.texture_over(descriptor, reach, offset, bytes_per_row)
+        self.texture_over(descriptor, reach, offset, bytes_per_row, false)
     }
 
     fn texture_over(
@@ -6704,6 +6790,7 @@ impl Buffer {
         reach: Reach,
         offset: u64,
         bytes_per_row: u64,
+        fresh: bool,
     ) -> Result<Texture, Error> {
         let mut d = *descriptor;
         d.storage_mode = match self.held() {
@@ -6718,7 +6805,7 @@ impl Buffer {
                 .device()
                 .texel_texture(&d, reach, self, offset, bytes_per_row);
         }
-        let over = Source::Over(self, offset, bytes_per_row);
+        let over = Source::Over(self, offset, bytes_per_row, fresh);
         self.device().texture(&d, reach, over)
     }
 }

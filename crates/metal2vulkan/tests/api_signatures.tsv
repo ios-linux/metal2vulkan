@@ -1468,6 +1468,7 @@ field	metal2vulkan-runtime::Metrics.first_use_variant_waits	pub first_use_varian
 field	metal2vulkan-runtime::Metrics.first_use_wait_max_nanos	pub first_use_wait_max_nanos: u64
 field	metal2vulkan-runtime::Metrics.first_use_wait_nanos	pub first_use_wait_nanos: u64
 field	metal2vulkan-runtime::Metrics.first_use_waits	pub first_use_waits: u64
+field	metal2vulkan-runtime::Metrics.fresh_host_textures	pub fresh_host_textures: u64
 field	metal2vulkan-runtime::Metrics.gpu_end_to_handler	pub gpu_end_to_handler: [u64; STAGE_BUCKETS]
 field	metal2vulkan-runtime::Metrics.gpu_end_to_handler_nanos	pub gpu_end_to_handler_nanos: u64
 field	metal2vulkan-runtime::Metrics.gpu_end_to_handler_steps_nanos	pub gpu_end_to_handler_steps_nanos: [u64; HANDLER_STEPS]
@@ -1641,6 +1642,7 @@ field	metal2vulkan-runtime::Metrics.texture_place_lock_waits	pub texture_place_l
 field	metal2vulkan-runtime::Metrics.translation_nanos	pub translation_nanos: u64
 field	metal2vulkan-runtime::Metrics.translations	pub translations: u64
 field	metal2vulkan-runtime::Metrics.translations_loaded	pub translations_loaded: u64
+field	metal2vulkan-runtime::Metrics.unpublished_textures_staged	pub unpublished_textures_staged: u64
 field	metal2vulkan-runtime::Metrics.unslotted_attachment_reads	pub unslotted_attachment_reads: u64
 field	metal2vulkan-runtime::Metrics.untimed_command_buffers	pub untimed_command_buffers: u64
 field	metal2vulkan-runtime::Metrics.upload_barriers	pub upload_barriers: u64
@@ -5947,6 +5949,7 @@ method	metal2vulkan-runtime::Buffer::did_modify_range	pub fn did_modify_range(&s
 method	metal2vulkan-runtime::Buffer::gpu_address	pub fn gpu_address(&self) -> u64
 method	metal2vulkan-runtime::Buffer::length	pub fn length(&self) -> u64
 method	metal2vulkan-runtime::Buffer::new_texture	pub fn new_texture(&self, descriptor: &TextureDescriptor, index: Option<u32>, offset: u64, bytes_per_row: u64) -> Result<Texture, Error>
+method	metal2vulkan-runtime::Buffer::new_unpublished_surface_texture	pub unsafe fn new_unpublished_surface_texture(&self, descriptor: &TextureDescriptor, index: Option<u32>, bytes_per_row: u64) -> Result<Texture, Error>
 method	metal2vulkan-runtime::Buffer::offset	pub fn offset(&self) -> u64
 method	metal2vulkan-runtime::ClearColor::new	pub fn new(red: f64, green: f64, blue: f64, alpha: f64) -> ClearColor
 method	metal2vulkan-runtime::ColorAttachmentDescriptor::new	pub fn new(pixel_format: metal::PixelFormat) -> ColorAttachmentDescriptor
