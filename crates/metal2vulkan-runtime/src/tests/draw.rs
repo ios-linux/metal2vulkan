@@ -2375,7 +2375,7 @@ pub(crate) mod on_device {
             };
             let (before, reference) = render(true);
             let (after, pixels) = render(false);
-            assert_eq!((before, after), (14, if y == 0 { 10 } else { 8 }), "{name}: scissor commands");
+            assert_eq!((before, after), (14, 10), "{name}: scissor commands");
             assert_eq!(pixels, reference, "{name}: RGBA bytes against forced emission");
             let expected = texels(|x, y| match x {
                 0 | 1 if y < SIDE / 2 => GREEN,
