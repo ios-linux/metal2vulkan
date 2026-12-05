@@ -801,7 +801,7 @@ pub struct RenderCommandEncoder {
     /// `clamp`.
     depth_bias: [f32; 3],
     /// Whether the last draw recorded the depth bias enabled.
-    biased: bool,
+    biased: Option<bool>,
     /// Bias factors changed before a draw with depth bias disabled.
     bias_pending: bool,
     /// Depth bias factor and enable commands emitted by this encoder.
@@ -827,8 +827,6 @@ pub struct RenderCommandEncoder {
     /// Topology and primitive restart commands emitted by this encoder.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd), feature = "experimental-gpu-tests"))]
     pub(crate) assembly_commands: [usize; 2],
-    /// The topology and primitive restart the last draw set.
-    topology: Option<(vk::PrimitiveTopology, bool)>,
     /// The pass's visibility result buffer and its `visibilityResultType`.
     visibility: Option<Visibility>,
     /// The visibility results' segments and their queries.
@@ -927,7 +925,7 @@ impl CommandBuffer {
                     line_width: 1.0,
                     raster,
                     depth_bias: [0.0; 3],
-                    biased: false,
+                    biased: None,
                     bias_pending: false,
                     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
                     bias_commands: [0; 2],
@@ -944,7 +942,6 @@ impl CommandBuffer {
                     index_binds: 0,
                     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd), feature = "experimental-gpu-tests"))]
                     assembly_commands: [0; 2],
-                    topology: None,
                     visibility,
                     results: Results::default(),
                     wrote: false,
@@ -3326,6 +3323,7 @@ impl RenderCommandEncoder {
             building.single_scissor = None;
             building.cull_mode = None;
             building.front_face = None;
+            building.assembly = None;
             self.references.last = None;
             self.dirty |= VIEWPORT | SCISSOR | CULL | FRONT | REFERENCE;
         }
@@ -4008,7 +4006,10 @@ impl RenderCommandEncoder {
                     self.blend_commands += 1;
                 }
             }
-            let topology_changed = self.topology != Some((topology, restart));
+            let building = self.building.as_mut().expect("an open render encoder");
+            let topology_changed = building
+                .assembly
+                .is_none_or(|(previous, _)| previous != topology);
             if dirty & BIAS != 0 || topology_changed {
                 // Metal biases triangles alone. Keep changed factors pending through draws
                 // with bias disabled, including a line drawn with nonzero factors.
@@ -4029,9 +4030,9 @@ impl RenderCommandEncoder {
                         self.bias_commands[0] += 1;
                     }
                 }
-                if self.topology.is_none() || biased != self.biased {
+                if self.biased != Some(biased) {
                     device.cmd_set_depth_bias_enable(command, biased);
-                    self.biased = biased;
+                    self.biased = Some(biased);
                     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
                     {
                         self.bias_commands[1] += 1;
@@ -4044,17 +4045,18 @@ impl RenderCommandEncoder {
                 {
                     self.assembly_commands[0] += 1;
                 }
-                // Every render pipeline keeps restart dynamic. A change between two lists
-                // or between two strips preserves the enable already recorded.
-                if self.topology.is_none_or(|(_, previous)| previous != restart) {
-                    device.cmd_set_primitive_restart_enable(command, restart);
-                    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd), feature = "experimental-gpu-tests"))]
-                    {
-                        self.assembly_commands[1] += 1;
-                    }
-                }
-                self.topology = Some((topology, restart));
             }
+            if building
+                .assembly
+                .is_none_or(|(_, previous)| previous != restart)
+            {
+                device.cmd_set_primitive_restart_enable(command, restart);
+                #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd), feature = "experimental-gpu-tests"))]
+                {
+                    self.assembly_commands[1] += 1;
+                }
+            }
+            building.assembly = Some((topology, restart));
             // A pass's own sample locations, once, before its first draw: the dynamic state of
             // every pipeline its draws take (`Raster::positions`), which no other pipeline's bind
             // disturbs between them. The command buffer records on a device that enabled the
@@ -4128,6 +4130,7 @@ impl RenderCommandEncoder {
         building.single_scissor = None;
         building.cull_mode = None;
         building.front_face = None;
+        building.assembly = None;
         self.references.last = None;
         self.dirty |= VIEWPORT | SCISSOR | CULL | FRONT | REFERENCE;
         let recorded = record(building, core);

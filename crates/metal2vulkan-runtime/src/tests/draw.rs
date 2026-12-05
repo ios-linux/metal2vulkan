@@ -1470,10 +1470,12 @@ pub(crate) mod on_device {
                     if x == 0 || kinds[x - 1] != kind {
                         paired_commands += 2;
                     }
+                    // The second encoder inherits triangle list with restart disabled.
+                    let inherited = usize::from(y != 0);
                     let enables = [1usize, 1, 1, 2, 2, 2, 2, 3][x];
                     assert_eq!(
                         encoder.assembly_commands,
-                        [paired_commands / 2, enables],
+                        [paired_commands / 2 - inherited, enables - inherited],
                         "{name}: ({x}, {y})"
                     );
                 }
@@ -1482,7 +1484,7 @@ pub(crate) mod on_device {
                         paired_commands,
                         encoder.assembly_commands.iter().sum::<usize>()
                     ),
-                    (14, 10)
+                    (14, if y == 0 { 10 } else { 8 })
                 );
                 encoder.end_encoding();
                 pass.color_attachments[0].load_action = crate::LoadAction::Load;
@@ -1638,6 +1640,91 @@ pub(crate) mod on_device {
             assert_eq!((before, after), ([8, 8], [4, 4]), "{name}: facing commands");
             assert_eq!(pixels, reference, "{name}: RGBA against fresh segments");
             let expected = texels(|x, _| if matches!(x, 0 | 1 | 5) { BLACK } else { WHITE });
+            assert_eq!(pixels, expected, "{name}: RGBA bytes");
+        });
+    }
+
+    #[cfg(all(feature = "experimental-gpu-tests", m2v_cpu_icd))]
+    #[test]
+    fn every_device_reuses_input_assembly_across_render_passes() {
+        use crate::PrimitiveType::{Line, LineStrip, Triangle, TriangleStrip};
+
+        let library = examples().expect("the runtime examples fixture");
+        let d = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        each_device("assembly_across_render_passes", |name, _, device| {
+            let pipeline = state(name, &device, &d);
+            let mut buffers = Buffers::new(&device);
+            let (positions, colors) = vertices(&device, &mut buffers);
+            let indices = buffers.of(&device, &[6, 0, 7, 0, 255, 255, 8, 0]);
+            let queue = device.new_command_queue(2).expect("a queue");
+            let render = |fresh: bool| {
+                let color = target(
+                    &device,
+                    PixelFormat::RGBA8Unorm,
+                    TextureUsage::RENDER_TARGET,
+                );
+                let mut pass = pass(&color, None);
+                let cb = queue.command_buffer().expect("a command buffer");
+                let event = device.new_event().expect("an event");
+                let mut total = [0; 2];
+                for x in 0..SIDE {
+                    // Column four repeats both values across a mandatory segment boundary.
+                    if x > 0 && (fresh || x == 4) {
+                        cb.encode_signal_event(&event, u64::from(x)).unwrap();
+                    }
+                    let mut encoder = cb.render_command_encoder(&pass).expect("a render encoder");
+                    encoder.set_render_pipeline_state(&pipeline).unwrap();
+                    encoder.set_vertex_buffer(Some(&positions), 0, 0).unwrap();
+                    encoder.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
+                    encoder.set_scissor_rect(ScissorRect {
+                        x: u64::from(x),
+                        y: 0,
+                        width: 1,
+                        height: u64::from(SIDE),
+                    });
+                    let kind = match x {
+                        0 | 1 | 7 => Triangle,
+                        2 => Line,
+                        3..=5 => TriangleStrip,
+                        _ => LineStrip,
+                    };
+                    if x == 5 {
+                        // The restart splits the strip before either side forms a triangle.
+                        let indexed = IndexBuffer {
+                            buffer: &indices,
+                            offset: 0,
+                            index_type: IndexType::UInt16,
+                        };
+                        encoder
+                            .draw_indexed_primitives(kind, 4, indexed, 1, 0, 0)
+                            .unwrap();
+                    } else if matches!(kind, Line | LineStrip) {
+                        encoder.draw_primitives(kind, 5, 2, 1, 0).unwrap();
+                    } else {
+                        encoder.draw_primitives(kind, 6, 3, 1, 0).unwrap();
+                    }
+                    let counts = encoder.assembly_commands;
+                    assert_eq!(
+                        counts,
+                        [
+                            usize::from(fresh || matches!(x, 0 | 2 | 3 | 4 | 6 | 7)),
+                            usize::from(fresh || matches!(x, 0 | 3 | 4 | 7)),
+                        ],
+                        "{name}: column {x}, fresh={fresh}"
+                    );
+                    total[0] += counts[0];
+                    total[1] += counts[1];
+                    encoder.end_encoding();
+                    pass.color_attachments[0].load_action = crate::LoadAction::Load;
+                }
+                run(name, &cb);
+                (total, read(&color, 4))
+            };
+            let (before, reference) = render(true);
+            let (after, pixels) = render(false);
+            assert_eq!((before, after), ([8, 8], [6, 4]), "{name}: assembly commands");
+            assert_eq!(pixels, reference, "{name}: RGBA against fresh segments");
+            let expected = texels(|x, _| if matches!(x, 2 | 5 | 6) { BLACK } else { WHITE });
             assert_eq!(pixels, expected, "{name}: RGBA bytes");
         });
     }
@@ -2109,7 +2196,7 @@ pub(crate) mod on_device {
             };
             let (before, reference) = render(true);
             let (after, pixels) = render(false);
-            assert_eq!((before, after), (14, 10), "{name}: scissor commands");
+            assert_eq!((before, after), (14, if y == 0 { 10 } else { 8 }), "{name}: scissor commands");
             assert_eq!(pixels, reference, "{name}: RGBA bytes against forced emission");
             let expected = texels(|x, y| match x {
                 0 | 1 if y < SIDE / 2 => GREEN,

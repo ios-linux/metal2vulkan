@@ -278,6 +278,8 @@ pub(crate) struct Building {
     /// Last dynamic triangle-facing commands recorded in this segment.
     pub(crate) cull_mode: Option<vk::CullModeFlags>,
     pub(crate) front_face: Option<vk::FrontFace>,
+    /// Primitive topology and restart enable last recorded in this segment.
+    pub(crate) assembly: Option<(vk::PrimitiveTopology, bool)>,
     /// Index buffer, resolved byte offset and type last bound in this segment's command buffer.
     pub(crate) index_binding: Option<(vk::Buffer, u64, vk::IndexType)>,
     /// The vertex buffers bound in the current segment's command buffer: binding, buffer and
@@ -537,6 +539,7 @@ impl CommandBuffer {
                         single_scissor: None,
                         cull_mode: None,
                         front_face: None,
+                        assembly: None,
                         index_binding: None,
                         vertex: Vec::new(),
                         tally: Tally::default(),
@@ -1174,6 +1177,7 @@ impl Building {
         self.single_scissor = None;
         self.cull_mode = None;
         self.front_face = None;
+        self.assembly = None;
         self.index_binding = None;
         self.vertex.clear();
         Ok(command)
