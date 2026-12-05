@@ -57,7 +57,7 @@ mod heap_alias;
 mod held_loop_reads;
 mod image_reads;
 mod imageblock;
-mod import;
+pub(crate) mod import;
 mod import_overs;
 mod import_time;
 mod imported_aliases;

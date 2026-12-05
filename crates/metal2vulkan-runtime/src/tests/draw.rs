@@ -2514,6 +2514,98 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
         });
     }
 
+    /// Adjacent changes share a bind. Switching pipelines remaps the same two Vulkan
+    /// bindings to the other pair of Metal slots, even without another buffer setter.
+    #[test]
+    fn every_device_batches_adjacent_vertex_bindings() {
+        use crate::buffer::BufferObject;
+
+        let Some(library) = library(&engine_dir().join("fca_vertex_unread_attribute.ll")) else {
+            return;
+        };
+        let function = |name| {
+            let mut f = FunctionDescriptor::new(library.function(name).expect("the function"));
+            f.constants = FunctionConstantValues::defaults()
+                .with_index(0, FunctionConstantValue::new(DataType::Bool, [1]));
+            f.specialized = true;
+            StageSource::Function(f)
+        };
+        let descriptor = |base| {
+            let mut d = RenderPipelineDescriptor::new(function("fca_vertex_unread_attribute"));
+            d.fragment = Some(function("fca_fragment_unread_attribute"));
+            d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
+            let mut vertex = VertexDescriptor::new();
+            for a in 0..2 {
+                vertex.attributes.insert(
+                    a,
+                    VertexAttributeDescriptor::new(VertexFormat::Float4, 0, base + a),
+                );
+                vertex
+                    .layouts
+                    .insert(base + a, VertexBufferLayoutDescriptor::new(Some(16)));
+            }
+            d.vertex_descriptor = Some(vertex);
+            d
+        };
+        each_device("adjacent_vertex_binds", |name, _, device| {
+            let pipelines = [0, 2].map(|slot| state(name, &device, &descriptor(slot)));
+            let xy = floats(&[
+                -1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0,
+            ]);
+            // The fixture maps c to c * 0.5 + 0.25. These inputs produce exact endpoints.
+            let data = |c: [f32; 4]| floats(&c.map(|v| 2.0 * v - 0.5)).repeat(3);
+            let mut a = Buffers::sized(&device, MemoryClass::Shared.block_len());
+            let mut b = Buffers::sized(&device, MemoryClass::Shared.block_len());
+            let xy_a = a.of(&device, &xy);
+            let xy_b = b.of(&device, &xy);
+            let colors_a = a.of(&device, &[data(GREEN), data(WHITE)].concat());
+            let colors_b = b.of(&device, &data(BLUE));
+            let (one, at) = colors_a.device_range();
+            let (two, other_at) = colors_b.device_range();
+            assert_ne!(one, two);
+            assert_eq!(at, other_at);
+            let color = target(
+                &device,
+                PixelFormat::RGBA8Unorm,
+                TextureUsage::RENDER_TARGET,
+            );
+            let queue = device.new_command_queue(2).expect("a queue");
+            let mut pass = pass(&color, None);
+            let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
+            let cb = queue.command_buffer().expect("a command buffer");
+            for y in [0, SIDE / 2] {
+                let mut encoder = cb.render_command_encoder(&pass).expect("a render encoder");
+                for (slot, buffer) in [&xy_a, &colors_a, &xy_b, &colors_b].into_iter().enumerate() {
+                    draw(encoder.set_vertex_buffer(Some(buffer), 0, slot as u32));
+                }
+                for (x, count) in [1, 1, 2, 2, 3, 4, 4, 5].into_iter().enumerate() {
+                    let second = matches!(x, 2 | 3 | 7);
+                    draw(encoder.set_render_pipeline_state(&pipelines[usize::from(second)]));
+                    if x == 5 {
+                        draw(encoder.set_vertex_buffer_offset(48, 1));
+                    }
+                    encoder.set_scissor_rect(ScissorRect {
+                        x: x as u64,
+                        y: u64::from(y),
+                        width: 1,
+                        height: u64::from(SIDE / 2),
+                    });
+                    draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+                    assert_eq!(encoder.vertex_binds, count, "{name}: ({x}, {y})");
+                }
+                encoder.end_encoding();
+                pass.color_attachments[0].load_action = crate::LoadAction::Load;
+            }
+            run(name, &cb);
+            let want = texels(|x, _| match x {
+                2 | 3 | 7 => BLUE,
+                5 | 6 => WHITE,
+                _ => GREEN,
+            });
+            assert_eq!(read(&color, 4), want, "{name}: RGBA bytes");
+        });
+    }
+
     /// An attribute whose value reaches only a varying a function constant gates off is not read,
     /// as Metal's specialized function marks it inactive: with `has_color` false, a vertex
     /// descriptor of attribute 0 alone makes the state (no `VertexAttribute { attribute: 1 }`

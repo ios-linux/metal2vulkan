@@ -810,6 +810,9 @@ pub struct RenderCommandEncoder {
     /// Viewport and scissor commands emitted by this encoder, for the on-device draw test.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) clip_commands: [usize; 2],
+    /// Vertex buffer bind commands emitted by this encoder.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) vertex_binds: usize,
     /// The Vulkan index binding recorded in this rendering, if known.
     index_binding: Option<(vk::Buffer, u64, vk::IndexType)>,
     /// Index buffer bind commands emitted by this encoder.
@@ -921,6 +924,8 @@ impl CommandBuffer {
                     dirty: ALL,
                     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
                     clip_commands: [0; 2],
+                    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                    vertex_binds: 0,
                     index_binding: None,
                     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
                     index_binds: 0,
@@ -3103,9 +3108,32 @@ impl RenderCommandEncoder {
         // layout and the preprocess region, which holds the shape's bytes at their alignment,
         // until it retires (below).
         unsafe {
-            for &(binding, buffer, offset) in &self.facts.vertex {
-                if building.vertex_needed(binding, buffer, offset) {
-                    device.cmd_bind_vertex_buffers(command, binding, &[buffer], &[offset]);
+            let mut changed = self
+                .facts
+                .vertex
+                .iter()
+                .copied()
+                .filter(|&(slot, buffer, offset)| building.vertex_needed(slot, buffer, offset))
+                .peekable();
+            while let Some((first, buffer, offset)) = changed.next() {
+                // Batch adjacent changes only. A gap retains the binding already recorded there.
+                let mut buffers = [buffer; 8];
+                let mut offsets = [offset; 8];
+                let mut len = 1;
+                while len < buffers.len() {
+                    let Some((_, buffer, offset)) =
+                        changed.next_if(|&(slot, ..)| slot == first + len as u32)
+                    else {
+                        break;
+                    };
+                    buffers[len] = buffer;
+                    offsets[len] = offset;
+                    len += 1;
+                }
+                device.cmd_bind_vertex_buffers(command, first, &buffers[..len], &offsets[..len]);
+                #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                {
+                    self.vertex_binds += 1;
                 }
             }
             let binding = index.map(|(_, buffer, offset, ty)| (buffer, offset, ty));
