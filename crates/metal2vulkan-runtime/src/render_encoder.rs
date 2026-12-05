@@ -810,6 +810,9 @@ pub struct RenderCommandEncoder {
     /// Viewport and scissor commands emitted by this encoder, for the on-device draw test.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) clip_commands: [usize; 2],
+    /// Cull mode and front face commands emitted by this encoder.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) facing_commands: [usize; 2],
     /// Vertex buffer bind commands emitted by this encoder.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) vertex_binds: usize,
@@ -924,6 +927,8 @@ impl CommandBuffer {
                     dirty: ALL,
                     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
                     clip_commands: [0; 2],
+                    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                    facing_commands: [0; 2],
                     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
                     vertex_binds: 0,
                     index_binding: None,
@@ -1666,14 +1671,18 @@ impl RenderCommandEncoder {
 
     /// `setCullMode:`. Metal's default culls nothing.
     pub fn set_cull_mode(&mut self, mode: CullMode) {
-        self.cull_mode = mode;
-        self.dirty |= CULL;
+        if self.cull_mode != mode {
+            self.cull_mode = mode;
+            self.dirty |= CULL;
+        }
     }
 
     /// `setFrontFacingWinding:`. Metal's default is clockwise.
     pub fn set_front_facing_winding(&mut self, winding: Winding) {
-        self.winding = winding;
-        self.dirty |= FRONT;
+        if self.winding != winding {
+            self.winding = winding;
+            self.dirty |= FRONT;
+        }
     }
 
     /// `setDepthStencilState:`; `None` sets Metal's default state again, which tests nothing. A
@@ -3928,6 +3937,10 @@ impl RenderCommandEncoder {
                     CullMode::Back => vk::CullModeFlags::BACK,
                 };
                 device.cmd_set_cull_mode(command, mode);
+                #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                {
+                    self.facing_commands[0] += 1;
+                }
             }
             if dirty & FRONT != 0 {
                 let face = match self.winding {
@@ -3935,6 +3948,10 @@ impl RenderCommandEncoder {
                     Winding::CounterClockwise => vk::FrontFace::COUNTER_CLOCKWISE,
                 };
                 device.cmd_set_front_face(command, face);
+                #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                {
+                    self.facing_commands[1] += 1;
+                }
             }
             // Of the tests, the fields that differ from the ones last recorded; every field
             // before the first draw. A draw whose tests are not dirty copies none of them.
