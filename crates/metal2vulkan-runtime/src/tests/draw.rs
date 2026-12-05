@@ -1808,6 +1808,96 @@ pub(crate) mod on_device {
         });
     }
 
+    #[cfg(all(feature = "experimental-gpu-tests", m2v_cpu_icd))]
+    #[test]
+    fn every_device_elides_bit_identical_vulkan_viewports() {
+        use metal2vulkan::metal::BlendFactor;
+
+        let library = examples().expect("the runtime examples fixture");
+        let plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        let mut tinted = plain.clone();
+        let attachment = tinted.color_attachments[0].as_mut().expect("color zero");
+        attachment.blending_enabled = true;
+        attachment.source_rgb_blend_factor = BlendFactor::BlendColor;
+        each_device("bit_identical_vulkan_viewports", |name, _, device| {
+            let plain = state(name, &device, &plain);
+            let tinted = state(name, &device, &tinted);
+            let mut buffers = Buffers::new(&device);
+            let (positions, colors) = vertices(&device, &mut buffers);
+            let queue = device.new_command_queue(2).expect("a queue");
+            let render = |reference: bool| {
+                let color = target(&device, PixelFormat::RGBA8Unorm, TextureUsage::RENDER_TARGET);
+                let cb = queue.command_buffer().expect("a command buffer");
+                let mut pass = pass(&color, None);
+                let mut commands = 0;
+                for y in [0, SIDE / 2] {
+                    let mut encoder = cb.render_command_encoder(&pass).expect("a render encoder");
+                    encoder.set_vertex_buffer(Some(&positions), 0, 0).unwrap();
+                    encoder.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
+                    let tint = if y == 0 { GREEN } else { BLUE };
+                    encoder.set_blend_color(tint[0], tint[1], tint[2], tint[3]);
+                    for (x, expected) in [1, 1, 2, 3, 4, 4, 5, 5].into_iter().enumerate() {
+                        let viewport = Viewport {
+                            origin_x: if x < 2 { 0.0 } else { -0.0 },
+                            origin_y: f64::from(y),
+                            width: f64::from(SIDE) + if x == 1 { 1e-9 } else { 0.0 },
+                            height: match x {
+                                6 => 0.0,
+                                7 => 1.0,
+                                _ => f64::from(SIDE / 2),
+                            },
+                            znear: 0.0,
+                            zfar: 1.0,
+                        };
+                        if x == 5 {
+                            // Change and restore the viewport before any draw observes it.
+                            encoder.set_viewport(Viewport { width: 2.0, ..viewport }).unwrap();
+                        }
+                        if x == 3 {
+                            encoder.set_viewports(&[viewport; 2]).unwrap();
+                        } else {
+                            encoder.set_viewport(viewport).unwrap();
+                        }
+                        if reference {
+                            encoder.forget_recorded_viewport();
+                        }
+                        let pipeline = if x % 2 == 0 { &plain } else { &tinted };
+                        encoder.set_render_pipeline_state(pipeline).unwrap();
+                        encoder.set_scissor_rect(ScissorRect {
+                            x: x as u64,
+                            y: u64::from(y),
+                            width: 1,
+                            height: u64::from(SIDE / 2),
+                        });
+                        encoder.draw_primitives(PrimitiveType::Triangle, 6, 3, 1, 0).unwrap();
+                        assert_eq!(
+                            encoder.clip_commands[0],
+                            if reference { x + 1 } else { expected },
+                            "{name}: column {x}, pass at row {y}"
+                        );
+                    }
+                    commands += encoder.clip_commands[0];
+                    encoder.end_encoding();
+                    pass.color_attachments[0].load_action = crate::LoadAction::Load;
+                }
+                run(name, &cb);
+                (commands, read(&color, 4))
+            };
+            let (before, reference) = render(true);
+            let (after, pixels) = render(false);
+            assert_eq!((before, after), (16, 10), "{name}: viewport commands");
+            assert_eq!(pixels, reference, "{name}: RGBA bytes against forced emission");
+            let expected = texels(|x, y| match x {
+                6 => BLACK,
+                7 if y % (SIDE / 2) != 0 => BLACK,
+                _ if x % 2 == 0 => WHITE,
+                _ if y < SIDE / 2 => GREEN,
+                _ => BLUE,
+            });
+            assert_eq!(pixels, expected, "{name}: RGBA bytes");
+        });
+    }
+
     /// Different Metal rectangles can cover the same pixels through viewport zero.
     #[cfg(all(feature = "experimental-gpu-tests", m2v_cpu_icd))]
     #[test]

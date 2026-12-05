@@ -810,6 +810,8 @@ pub struct RenderCommandEncoder {
     /// Whether the last draw recorded an empty scissor, for points it does not rasterize
     /// ([`RenderCommandEncoder::draw_primitives`]).
     hidden: bool,
+    /// Bit patterns of the six fields of the last recorded count-one Vulkan viewport.
+    single_viewport: Option<[u32; 6]>,
     /// The last recorded count-one scissor, including its viewport intersection.
     single_scissor: Option<vk::Rect2D>,
     /// The dynamic state to record before the next draw.
@@ -936,6 +938,7 @@ impl CommandBuffer {
                     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
                     bias_commands: [0; 2],
                     hidden: false,
+                    single_viewport: None,
                     single_scissor: None,
                     recorded: RecordedTests::default(),
                     dirty: ALL,
@@ -3928,10 +3931,17 @@ impl RenderCommandEncoder {
                 for (at, viewport) in viewports.iter_mut().zip(&self.viewports[..count]) {
                     *at = vk_viewport(viewport);
                 }
-                device.cmd_set_viewport_with_count(command, &viewports[..count]);
-                #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-                {
-                    self.clip_commands[0] += 1;
+                let single = (count == 1).then(|| {
+                    let v = viewports[0];
+                    [v.x, v.y, v.width, v.height, v.min_depth, v.max_depth].map(f32::to_bits)
+                });
+                if single.is_none() || single != self.single_viewport {
+                    device.cmd_set_viewport_with_count(command, &viewports[..count]);
+                    self.single_viewport = single;
+                    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                    {
+                        self.clip_commands[0] += 1;
+                    }
                 }
             }
             if dirty & (VIEWPORT | SCISSOR) != 0 || hidden != self.hidden {
@@ -4258,6 +4268,12 @@ impl RenderCommandEncoder {
     /// Stencil op, compare mask and write mask commands emitted by this encoder.
     pub(crate) fn stencil_face_commands(&self) -> [usize; 3] {
         self.recorded.commands
+    }
+
+    /// Restore unconditional emission for a dirty viewport in the reference render.
+    #[cfg(all(feature = "experimental-gpu-tests", m2v_cpu_icd))]
+    pub(crate) fn forget_recorded_viewport(&mut self) {
+        self.single_viewport = None;
     }
 
     /// The push bytes the encoder's last draw filled, which `tests::bicubic` reads its fields'
