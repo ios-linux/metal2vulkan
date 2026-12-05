@@ -130,3 +130,84 @@ fn a_partial_load_reuses_the_store_until_an_overlapping_write() {
         free(mapping);
     });
 }
+
+/// A discard load can skip the imported bytes only when it covers the entire color image.
+#[cfg(m2v_cpu_icd)]
+#[test]
+fn discard_load_skips_only_the_full_import() {
+    const WIDTH: u32 = 64;
+    let library = examples().expect("runtime_examples.ll on the CPU ICD lane");
+    let format = PixelFormat::RGBA8Unorm;
+    let pipeline = descriptor(&library, "colored_fragment", format);
+    each_device("discard import", |name, _, device| {
+        let (_, alignment) = device.core().imports.host.as_ref().expect("host import");
+        let row = u64::from(WIDTH) * 4;
+        let linear = device
+            .minimum_linear_texture_alignment(format)
+            .expect("alignment");
+        let pitch = row.next_multiple_of(linear) + linear;
+        let len = (pitch * u64::from(SIDE)).next_multiple_of(*alignment);
+        let (pointer, mapping) = host_memory(len, *alignment);
+        let (release, released) = releasing();
+        // SAFETY: the allocation stays live until the import releases it below.
+        let (block, _) =
+            unsafe { device.import_host_memory(pointer, len, release) }.expect("import");
+        let backing = device.new_buffer(block.id, 0, len, None).expect("backing");
+        let index = IndexClass::Texture.range().start;
+        device
+            .grant_indices(IndexClass::Texture, index, 1)
+            .expect("texture index");
+        let mut d = TextureDescriptor::new(TextureType::Type2D, format, WIDTH, SIDE);
+        d.usage = TextureUsage::RENDER_TARGET;
+        let color = backing
+            .new_texture(&d, Some(index), 0, pitch)
+            .expect("target");
+        let state = state(name, &device, &pipeline);
+        let mut buffers = Buffers::new(&device);
+        let (positions, colors) = vertices(&device, &mut buffers);
+        let queue = device.new_command_queue(4).expect("queue");
+        let mut discard = pass(&color, None);
+        discard.color_attachments[0].load_action = LoadAction::DontCare;
+        discard.color_attachments[0].store_action = StoreAction::Store;
+        let mut expected: Vec<_> = (0..len).map(|at| (at * 7) as u8).collect();
+        for width in [32, WIDTH] {
+            discard.render_target_width = width;
+            let before = device.counters().metrics();
+            let cb = queue.command_buffer().expect("command buffer");
+            let mut draw = cb.render_command_encoder(&discard).expect("discard");
+            draw.set_render_pipeline_state(&state).expect("pipeline");
+            draw.set_vertex_buffer(Some(&positions), 0, 0)
+                .expect("positions");
+            draw.set_vertex_buffer(Some(&colors), 0, 1).expect("colors");
+            draw.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0)
+                .expect("blue");
+            draw.end_encoding();
+            run(name, &cb);
+            let after = device.counters().metrics();
+            assert_eq!(
+                after.over_copy_in_elided - before.over_copy_in_elided,
+                u64::from(width == WIDTH),
+                "{name}: elided at width {width}"
+            );
+            assert_eq!(
+                after.over_copies_imported_in - before.over_copies_imported_in,
+                u64::from(width != WIDTH),
+                "{name}: uploads at width {width}"
+            );
+            for y in 0..u64::from(SIDE) {
+                let start = (y * pitch) as usize;
+                for pixel in expected[start..start + width as usize * 4].chunks_exact_mut(4) {
+                    pixel.copy_from_slice(&[0, 0, 255, 255]);
+                }
+            }
+            // SAFETY: all len bytes were initialized and the GPU has completed its write.
+            let bytes = unsafe { std::slice::from_raw_parts(pointer.as_ptr(), len as usize) };
+            assert_eq!(bytes, expected, "{name}: imported bytes at width {width}");
+        }
+        drop((discard, color, backing, block, queue));
+        wait_until(&device, "host import release", || {
+            released.load(Ordering::SeqCst)
+        });
+        free(mapping);
+    });
+}

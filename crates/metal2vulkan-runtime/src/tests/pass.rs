@@ -35,6 +35,21 @@ use crate::{ClearColor, LoadAction, PixelFormat, StoreAction};
 use ash::vk;
 use metal2vulkan::metal::format::FormatEmulation;
 
+#[test]
+fn only_full_clear_and_discard_loads_skip_the_import() {
+    use crate::pass::discards_import;
+    use vk::AttachmentLoadOp as Op;
+
+    let full = [64, 64];
+    let part = [32, 64];
+    for op in [Op::CLEAR, Op::DONT_CARE] {
+        assert!(discards_import(op, full, full, full));
+        assert!(!discards_import(op, part, part, full));
+        assert!(!discards_import(op, part, full, full));
+    }
+    assert!(!discards_import(Op::LOAD, full, full, full));
+}
+
 /// Each load action is Vulkan's of the same name, and every store action but
 /// `CustomSampleDepthStore`, a gap, stores.
 #[test]

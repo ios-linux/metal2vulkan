@@ -1834,14 +1834,14 @@ impl Building {
     }
 
     /// Pass-specific [`overs_before`](Self::overs_before) that checks, in the exact segment the
-    /// pass will record into (after any pending-signal split), whether `full_clear_id` has not yet
+    /// pass will record into (after any pending-signal split), whether `discarded_id` has not yet
     /// been used in that segment. Returns that id when eligible so the caller may cancel only its
     /// leading upload once `pass.begin` has been recorded.
     pub(crate) fn overs_before_pass<'a>(
         &mut self,
         reached: impl IntoIterator<Item = (Reached<'a>, Access)>,
         unbound: bool,
-        full_clear_id: Option<u32>,
+        discarded_id: Option<u32>,
     ) -> Result<Option<u32>, Error> {
         if !self.copies_over() {
             return Ok(None);
@@ -1849,16 +1849,16 @@ impl Building {
         if !self.last().signals.is_empty() {
             self.split()?;
         }
-        let first_clear = full_clear_id.filter(|id| !self.last().overs.has_used(*id));
+        let first_discard = discarded_id.filter(|id| !self.last().overs.has_used(*id));
         let copies = self.overs_owed(reached, unbound);
         self.record_overs(copies)?;
-        Ok(first_clear)
+        Ok(first_discard)
     }
 
     /// Cancels the leading upload for `texture` in the current segment after a proven full-extent
-    /// clear pass has begun, counting the elided upload in [`crate::Metrics::over_copy_in_elided`].
-    pub(crate) fn cancel_first_clear_lean(&mut self, texture: u32) {
-        if self.last().overs.cancel_first_clear_lean(texture) {
+    /// clear or discard load has begun, counting the elided upload in [`crate::Metrics::over_copy_in_elided`].
+    pub(crate) fn cancel_first_discard_lean(&mut self, texture: u32) {
+        if self.last().overs.cancel_first_discard_lean(texture) {
             self.device.core().counters.over_copy_in_elided();
         }
     }

@@ -788,13 +788,25 @@ thread_local! {
     pub(crate) static TARGET_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// Whether the attachment's initial load consumes none of the imported level's texels.
+pub(crate) fn discards_import(
+    load: vk::AttachmentLoadOp,
+    area: [u32; 2],
+    reach: [u32; 2],
+    extent: [u32; 2],
+) -> bool {
+    matches!(load, vk::AttachmentLoadOp::CLEAR | vk::AttachmentLoadOp::DONT_CARE)
+        && area == extent
+        && reach == extent
+}
+
 impl Pass {
     /// Where this pass is a single-target, single-sample, non-resolving, non-stand-in full-extent
-    /// colour `CLEAR + STORE` on an imported (non-exported) copied-over texture's base level and
+    /// colour clear or discard load with a store on an imported (non-exported) copied-over texture's base level and
     /// layer, returns that texture's `TextureInner::id()`. A segment whose first use of that
     /// texture is this pass may safely cancel its leading buffer-to-image upload once `pass.begin`
-    /// has been recorded (`crate::over::Overs::cancel_first_clear_lean`).
-    pub(crate) fn full_clear_imported_target(&self) -> Option<u32> {
+    /// has been recorded (`crate::over::Overs::cancel_first_discard_lean`).
+    pub(crate) fn discarded_imported_target(&self) -> Option<u32> {
         if self.depth.is_some()
             || self.stencil.is_some()
             || self.resolving
@@ -810,7 +822,6 @@ impl Pass {
         }
         if target.resolve.is_some()
             || target.stand_in.is_some()
-            || target.load != vk::AttachmentLoadOp::CLEAR
             || target.store != vk::AttachmentStoreOp::STORE
         {
             return None;
@@ -821,8 +832,7 @@ impl Pass {
             || a.layer != 0
             || a.layers != 1
             || a.volume
-            || self.reach != a.extent
-            || self.area != a.extent
+            || !discards_import(target.load, self.area, self.reach, a.extent)
         {
             return None;
         }
