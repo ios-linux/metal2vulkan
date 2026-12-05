@@ -271,6 +271,10 @@ pub(crate) struct Building {
     pushed: Pushed,
     /// The current segment wrote memory the host may read: its end barrier reaches the host.
     host_written: bool,
+    /// Bit patterns of the six fields of the last recorded count-one Vulkan viewport.
+    pub(crate) single_viewport: Option<[u32; 6]>,
+    /// The last recorded count-one scissor, including its viewport intersection.
+    pub(crate) single_scissor: Option<vk::Rect2D>,
     /// Index buffer, resolved byte offset and type last bound in this segment's command buffer.
     pub(crate) index_binding: Option<(vk::Buffer, u64, vk::IndexType)>,
     /// The vertex buffers bound in the current segment's command buffer: binding, buffer and
@@ -526,6 +530,8 @@ impl CommandBuffer {
                         drawn: None,
                         pushed: Pushed::default(),
                         host_written: false,
+                        single_viewport: None,
+                        single_scissor: None,
                         index_binding: None,
                         vertex: Vec::new(),
                         tally: Tally::default(),
@@ -1159,6 +1165,8 @@ impl Building {
         self.views.unbound();
         self.drawn = None;
         self.pushed = Pushed::default();
+        self.single_viewport = None;
+        self.single_scissor = None;
         self.index_binding = None;
         self.vertex.clear();
         Ok(command)

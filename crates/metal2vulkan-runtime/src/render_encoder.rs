@@ -810,10 +810,6 @@ pub struct RenderCommandEncoder {
     /// Whether the last draw recorded an empty scissor, for points it does not rasterize
     /// ([`RenderCommandEncoder::draw_primitives`]).
     hidden: bool,
-    /// Bit patterns of the six fields of the last recorded count-one Vulkan viewport.
-    single_viewport: Option<[u32; 6]>,
-    /// The last recorded count-one scissor, including its viewport intersection.
-    single_scissor: Option<vk::Rect2D>,
     /// The dynamic state to record before the next draw.
     dirty: u32,
     /// Viewport and scissor commands emitted by this encoder, for the on-device draw test.
@@ -936,8 +932,6 @@ impl CommandBuffer {
                     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
                     bias_commands: [0; 2],
                     hidden: false,
-                    single_viewport: None,
-                    single_scissor: None,
                     recorded: RecordedTests::default(),
                     dirty: ALL,
                     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -3328,8 +3322,10 @@ impl RenderCommandEncoder {
             building.keep_executed(executed);
             building.pushes_lost();
             building.index_binding = None;
+            building.single_viewport = None;
+            building.single_scissor = None;
             self.references.last = None;
-            self.dirty |= REFERENCE;
+            self.dirty |= VIEWPORT | SCISSOR | REFERENCE;
         }
         // After a draw by bits, the push bytes keep every fragment again, and the next draw
         // records the encoder's tests and reference where they differ from the last draw's.
@@ -3932,9 +3928,10 @@ impl RenderCommandEncoder {
                     let v = viewports[0];
                     [v.x, v.y, v.width, v.height, v.min_depth, v.max_depth].map(f32::to_bits)
                 });
-                if single.is_none() || single != self.single_viewport {
+                let building = self.building.as_mut().expect("an open render encoder");
+                if single.is_none() || single != building.single_viewport {
                     device.cmd_set_viewport_with_count(command, &viewports[..count]);
-                    self.single_viewport = single;
+                    building.single_viewport = single;
                     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
                     {
                         self.clip_commands[0] += 1;
@@ -3950,9 +3947,10 @@ impl RenderCommandEncoder {
                 }
                 // Multi-viewport commands replace both the count and the rectangle array.
                 let single = (count == 1).then(|| scissors[0]);
-                if single.is_none() || single != self.single_scissor {
+                let building = self.building.as_mut().expect("an open render encoder");
+                if single.is_none() || single != building.single_scissor {
                     device.cmd_set_scissor_with_count(command, &scissors[..count]);
-                    self.single_scissor = single;
+                    building.single_scissor = single;
                     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
                     {
                         self.clip_commands[1] += 1;
@@ -4116,8 +4114,10 @@ impl RenderCommandEncoder {
         unsafe { core.device.cmd_end_rendering(self.command) };
         building.count(Metric::RenderingInterrupts);
         building.index_binding = None;
+        building.single_viewport = None;
+        building.single_scissor = None;
         self.references.last = None;
-        self.dirty |= REFERENCE;
+        self.dirty |= VIEWPORT | SCISSOR | REFERENCE;
         let recorded = record(building, core);
         // SAFETY: the command buffer records outside any rendering and keeps each attachment's
         // texture until it retires; each attachment stays in the layout the pass renders it in,
@@ -4270,7 +4270,10 @@ impl RenderCommandEncoder {
     /// Restore unconditional emission for a dirty viewport in the reference render.
     #[cfg(all(feature = "experimental-gpu-tests", m2v_cpu_icd))]
     pub(crate) fn forget_recorded_viewport(&mut self) {
-        self.single_viewport = None;
+        self.building
+            .as_mut()
+            .expect("an open render encoder")
+            .single_viewport = None;
     }
 
     /// The push bytes the encoder's last draw filled, which `tests::bicubic` reads its fields'

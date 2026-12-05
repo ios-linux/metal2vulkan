@@ -1898,6 +1898,74 @@ pub(crate) mod on_device {
         });
     }
 
+    #[cfg(all(feature = "experimental-gpu-tests", m2v_cpu_icd))]
+    #[test]
+    fn every_device_reuses_viewport_and_scissor_across_render_passes() {
+        let library = examples().expect("the runtime examples fixture");
+        let d = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        each_device("clip_across_render_passes", |name, _, device| {
+            let pipeline = state(name, &device, &d);
+            let mut buffers = Buffers::new(&device);
+            let (positions, colors) = vertices(&device, &mut buffers);
+            let queue = device.new_command_queue(2).expect("a queue");
+            let render = |fresh: bool| {
+                let color = target(&device, PixelFormat::RGBA8Unorm, TextureUsage::RENDER_TARGET);
+                let mut pass = pass(&color, None);
+                let cb = queue.command_buffer().expect("a command buffer");
+                let event = device.new_event().expect("an event");
+                let mut total = [0; 2];
+                for (i, y) in [0u64, 0, 2, 2, 2, 4, 6, 6].into_iter().enumerate() {
+                    // At pass four both values match the preceding segment.
+                    if i > 0 && (fresh || i == 4) {
+                        cb.encode_signal_event(&event, i as u64).expect("a signal");
+                    }
+                    let mut encoder = cb.render_command_encoder(&pass).expect("a render encoder");
+                    encoder.set_render_pipeline_state(&pipeline).unwrap();
+                    encoder.set_vertex_buffer(Some(&positions), 0, 0).unwrap();
+                    encoder.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
+                    if (2..6).contains(&i) {
+                        encoder.set_viewport(Viewport {
+                            origin_x: 0.0,
+                            origin_y: 0.0,
+                            width: f64::from(SIDE / 2),
+                            height: f64::from(SIDE),
+                            znear: 0.0,
+                            zfar: 1.0,
+                        }).unwrap();
+                    }
+                    encoder.set_scissor_rect(ScissorRect {
+                        x: 0,
+                        y,
+                        width: u64::from(SIDE),
+                        height: 2,
+                    });
+                    let first = if i % 2 == 0 { 3 } else { 6 };
+                    encoder.draw_primitives(PrimitiveType::Triangle, first, 3, 1, 0).unwrap();
+                    let viewport = fresh || matches!(i, 0 | 2 | 4 | 6);
+                    let scissor = viewport || i == 5;
+                    assert_eq!(encoder.clip_commands, [usize::from(viewport), usize::from(scissor)],
+                        "{name}: pass {i}, fresh={fresh}");
+                    total[0] += encoder.clip_commands[0];
+                    total[1] += encoder.clip_commands[1];
+                    encoder.end_encoding();
+                    pass.color_attachments[0].load_action = crate::LoadAction::Load;
+                }
+                run(name, &cb);
+                (total, read(&color, 4))
+            };
+            let (before, reference) = render(true);
+            let (after, pixels) = render(false);
+            assert_eq!((before, after), ([8, 8], [4, 5]), "{name}: clip commands");
+            assert_eq!(pixels, reference, "{name}: RGBA against fresh segments");
+            let expected = texels(|x, y| match y {
+                2..=5 if x >= SIDE / 2 => BLACK,
+                2 | 3 => BLUE,
+                _ => WHITE,
+            });
+            assert_eq!(pixels, expected, "{name}: RGBA bytes");
+        });
+    }
+
     /// Different Metal rectangles can cover the same pixels through viewport zero.
     #[cfg(all(feature = "experimental-gpu-tests", m2v_cpu_icd))]
     #[test]
