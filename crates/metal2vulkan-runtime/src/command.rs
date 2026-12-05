@@ -1992,15 +1992,6 @@ impl CbInner {
     pub(crate) fn stamp_pair(&self) -> Option<times::Pair> {
         lock(&self.state).stamps
     }
-
-    /// Its start and end timestamps, once its submission signalled having recorded both: none
-    /// where it took no pair, or where its pair reads as not available ([`Pair::times`]).
-    pub(crate) fn stamps(&self, core: &Core) -> Option<(u64, u64)> {
-        let pair = lock(&self.state).stamps?;
-        // SAFETY: the pair's pool is the device's, and only this command buffer's retirement
-        // resets its two queries, after this read.
-        unsafe { pair.times(&core.device, &core.counters) }
-    }
 }
 
 thread_local! {

@@ -531,7 +531,7 @@ impl Retiree {
         }
     }
 
-    /// Whether this retiree has an eligible timestamp pair (`CommandBufferInner::stamp_pair`).
+    /// Whether this retiree has an eligible timestamp pair (`CbInner::stamp_pair`).
     fn stamp_pair(&self) -> Option<times::Pair> {
         match &self.item {
             Item::Command {
@@ -540,20 +540,6 @@ impl Retiree {
                 written: 2,
                 ..
             } => cb.stamp_pair(),
-            _ => None,
-        }
-    }
-
-    /// A completed command buffer's two timestamps, where it recorded both: the read does not
-    /// wait (`readback::timestamps`), so a pair a cancelled submission never wrote reads as none.
-    fn stamps(&self, core: &Core) -> Option<(u64, u64)> {
-        match &self.item {
-            Item::Command {
-                cb,
-                error: None,
-                written: 2,
-                ..
-            } => cb.stamps(core),
             _ => None,
         }
     }
@@ -808,10 +794,11 @@ pub(crate) fn run(core: Arc<Core>) {
             let stamps: Vec<Option<(u64, u64)>> = retire
                 .iter()
                 .map(|retiree| {
-                    if retiree.stamp_pair().is_some() {
-                        pairs_attempted += 1;
-                    }
-                    retiree.stamps(&core)
+                    let pair = retiree.stamp_pair()?;
+                    pairs_attempted += 1;
+                    // SAFETY: the pair's pool is the device's, and only this retiree's
+                    // subsequent retirement resets its two queries after this read returns.
+                    unsafe { pair.times(&core.device, &core.counters) }
                 })
                 .collect();
             let stamped = times::host_time();
