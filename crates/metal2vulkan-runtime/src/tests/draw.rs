@@ -2555,12 +2555,12 @@ define <4 x float> @fragment(<4 x float> %rgba) {
         let function = |name| {
             StageSource::Function(FunctionDescriptor::new(library.function(name).expect("the function")))
         };
-        let descriptor = |base| {
+        let descriptor = |base: u32| {
             let mut d = RenderPipelineDescriptor::new(function("vertex"));
             d.fragment = Some(function("fragment"));
             d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
             let mut vertex = VertexDescriptor::new();
-            for (a, slot) in [0, 4, 9].into_iter().enumerate() {
+            for (a, slot) in [0u32, 4, 9].into_iter().enumerate() {
                 vertex.attributes.insert(
                     a as u32,
                     VertexAttributeDescriptor::new(VertexFormat::Float4, 0, base + slot),
