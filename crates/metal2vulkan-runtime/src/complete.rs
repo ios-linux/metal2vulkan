@@ -1001,7 +1001,8 @@ fn scatter_batch_stamps(
     stamps: &mut [Option<(u64, u64)>],
 ) -> u64 {
     let mut unavailable = 0_u64;
-    for (entry, q) in run.iter().zip(records.chunks_exact(2)) {
+    let (pairs, _) = records.as_chunks::<2>();
+    for (entry, q) in run.iter().zip(pairs) {
         if q[0][1] != 0 && q[1][1] != 0 {
             stamps[entry.retire_index] = Some((q[0][0], q[1][0]));
         } else {
