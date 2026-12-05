@@ -1489,6 +1489,42 @@ impl Device {
         // The memory type affects binding only. Plan selection needs the import handle.
         let host = Laid::FreshHost(0);
         linear_over_plan(core, d, &shape, &mut plan, host, false).ok()?;
+        // A layout offered to the broker must implement the requested usages on
+        // these pages. An extended image may store only through another format.
+        if d.usage.contains(TextureUsage::SHADER_WRITE) {
+            let required = vk::FormatFeatureFlags2::STORAGE_IMAGE
+                | vk::FormatFeatureFlags2::STORAGE_WRITE_WITHOUT_FORMAT;
+            if !plan.storage || !core.format_features(plan.format).0.contains(required) {
+                return None;
+            }
+        }
+        if d.usage.contains(TextureUsage::PIXEL_FORMAT_VIEW) {
+            // For the packed broker formats require an additional, sampleable
+            // byte-order view. The ordinary plan can already list an sRGB twin.
+            let alternate = match d.pixel_format {
+                PixelFormat::BGRA8Unorm => Some(vk::Format::R8G8B8A8_UNORM),
+                PixelFormat::RGBA8Unorm => Some(vk::Format::B8G8R8A8_UNORM),
+                _ => None,
+            };
+            // Views derive their roles from the optimal-format profile. Keep
+            // those roles valid for every listed format on this linear image.
+            let features = kept_features(plan.linear_usage());
+            let views_fit = plan.view_formats.iter().all(|&format| {
+                let (linear, optimal) = core.format_features(format);
+                linear.contains(optimal & features)
+            });
+            if plan.view_formats.is_empty()
+                || !views_fit
+                || alternate.is_some_and(|format| {
+                    plan.format == format
+                        || !plan.view_formats.contains(&format)
+                        || !core.format_features(format).0
+                            .contains(vk::FormatFeatureFlags2::SAMPLED_IMAGE)
+                })
+            {
+                return None;
+            }
+        }
         let mut formats = plan.format_list();
         let mut external = vk::ExternalMemoryImageCreateInfo::default()
             .handle_types(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
