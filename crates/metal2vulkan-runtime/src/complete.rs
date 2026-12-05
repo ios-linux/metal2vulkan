@@ -993,6 +993,24 @@ fn coalesce_stamp_runs(entries: &mut [StampEntry]) -> Vec<std::ops::Range<usize>
     runs
 }
 
+/// Decodes a batch of `[timestamp, availability]` query results for `run` into `stamps` at each
+/// entry's original `retire_index`, returning the count of unavailable pairs.
+fn scatter_batch_stamps(
+    run: &[StampEntry],
+    records: &[[u64; 2]],
+    stamps: &mut [Option<(u64, u64)>],
+) -> u64 {
+    let mut unavailable = 0_u64;
+    for (entry, q) in run.iter().zip(records.chunks_exact(2)) {
+        if q[0][1] != 0 && q[1][1] != 0 {
+            stamps[entry.retire_index] = Some((q[0][0], q[1][0]));
+        } else {
+            unavailable += 1;
+        }
+    }
+    unavailable
+}
+
 /// Reads timestamps for all eligible completed retirees in one round, coalescing contiguous
 /// query pairs in the same pool into single `vkGetQueryPoolResults` calls with
 /// `TYPE_64 | WITH_AVAILABILITY` (and no `WAIT`/`PARTIAL`). Preserves original retiree index order
@@ -1050,21 +1068,37 @@ fn read_round_stamps(retire: &[Retiree], core: &Core) -> (Vec<Option<(u64, u64)>
         // `pool`, each owned by a live retiree in `retire` whose queries are only reset later
         // during retirement.
         let ok = unsafe { readback::timestamps_batch(&core.device, pool, first, slice) };
-        if ok {
-            for (entry, q) in run.iter().zip(slice.chunks_exact(2)) {
-                if q[0][1] != 0 && q[1][1] != 0 {
-                    stamps[entry.retire_index] = Some((q[0][0], q[1][0]));
-                } else {
-                    core.counters.count(Metric::StampsNotAvailable);
-                }
-            }
-        } else {
-            for _ in run {
-                core.counters.count(Metric::StampsNotAvailable);
-            }
+        let unavailable = match ok {
+            true => scatter_batch_stamps(run, slice, &mut stamps),
+            false => run.len() as u64,
+        };
+        for _ in 0..unavailable {
+            core.counters.count(Metric::StampsNotAvailable);
         }
     }
     (stamps, query_calls, pairs_attempted)
+}
+
+fn nanos(duration: Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+
+impl Core {
+    /// Waits, up to `deadline`, for the batch of progress `value` and every one before it. True
+    /// once they completed, or the device is lost and runs nothing more; false at the deadline.
+    pub(crate) fn wait_progress(&self, value: u64, deadline: Option<Instant>) -> bool {
+        let semaphores = [self.done.progress];
+        let values = [value];
+        let wait = vk::SemaphoreWaitInfo::default()
+            .semaphores(&semaphores)
+            .values(&values);
+        let nanos = deadline.map_or(u64::MAX, |deadline| {
+            nanos(deadline.saturating_duration_since(Instant::now()))
+        });
+        // SAFETY: the progress semaphore is the device's.
+        let result = unsafe { self.device.wait_semaphores(&wait, nanos) };
+        result != Err(vk::Result::TIMEOUT)
+    }
 }
 
 #[cfg(test)]
@@ -1112,28 +1146,25 @@ mod stamp_batch_tests {
         assert!(coalesce_stamp_runs(&mut empty).is_empty());
 
         let mut single = vec![entry(7, 14, 2)];
-        assert_eq!(coalesce_stamp_runs(&mut single), vec![0..1]);
+        let runs = coalesce_stamp_runs(&mut single);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0], 0..1);
     }
-}
 
-fn nanos(duration: Duration) -> u64 {
-    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
-}
-
-impl Core {
-    /// Waits, up to `deadline`, for the batch of progress `value` and every one before it. True
-    /// once they completed, or the device is lost and runs nothing more; false at the deadline.
-    pub(crate) fn wait_progress(&self, value: u64, deadline: Option<Instant>) -> bool {
-        let semaphores = [self.done.progress];
-        let values = [value];
-        let wait = vk::SemaphoreWaitInfo::default()
-            .semaphores(&semaphores)
-            .values(&values);
-        let nanos = deadline.map_or(u64::MAX, |deadline| {
-            nanos(deadline.saturating_duration_since(Instant::now()))
-        });
-        // SAFETY: the progress semaphore is the device's.
-        let result = unsafe { self.device.wait_semaphores(&wait, nanos) };
-        result != Err(vk::Result::TIMEOUT)
+    #[test]
+    fn mixed_availability_preserves_available_neighbors() {
+        let run = vec![entry(1, 0, 2), entry(1, 2, 0), entry(1, 4, 1)];
+        let records = [
+            [100, 1],
+            [200, 1], // retire_index 2: both available
+            [300, 1],
+            [400, 0], // retire_index 0: end unavailable -> None
+            [500, 1],
+            [600, 1], // retire_index 1: both available
+        ];
+        let mut stamps = vec![None; 3];
+        let unavailable = scatter_batch_stamps(&run, &records, &mut stamps);
+        assert_eq!(unavailable, 1);
+        assert_eq!(stamps, vec![None, Some((500, 600)), Some((100, 200))]);
     }
 }

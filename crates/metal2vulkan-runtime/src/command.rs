@@ -1809,7 +1809,7 @@ impl Building {
     }
 
     /// Cancels the leading upload for `texture` in the current segment after a proven full-extent
-    /// clear pass has begun, counting the elided upload in [`Metrics::over_copy_in_elided`].
+    /// clear pass has begun, counting the elided upload in [`crate::Metrics::over_copy_in_elided`].
     pub(crate) fn cancel_first_clear_lean(&mut self, texture: u32) {
         if self.last().overs.cancel_first_clear_lean(texture) {
             self.device.core().counters.over_copy_in_elided();
