@@ -1618,6 +1618,106 @@ pub(crate) mod on_device {
         });
     }
 
+    /// A color-masked draw writes stencil on front faces only. A white draw then tests
+    /// the low bit in even columns and compares with a zero mask in odd columns.
+    #[test]
+    fn every_device_combines_equal_stencil_faces() {
+        use metal2vulkan::metal::{ColorWriteMask, Winding};
+        let library = examples().expect("the runtime examples fixture");
+        let mut plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        plain.stencil_format = Some(PixelFormat::Stencil8);
+        let mut mark = plain.clone();
+        mark.color_attachments[0]
+            .as_mut()
+            .expect("color zero")
+            .write_mask = ColorWriteMask::NONE;
+        each_device("stencil_face_commands", |name, _, device| {
+            let plain = state(name, &device, &plain);
+            let mark = state(name, &device, &mark);
+            let mut writer = DepthStencilDescriptor::default();
+            for face in [
+                &mut writer.front_face_stencil,
+                &mut writer.back_face_stencil,
+            ] {
+                face.depth_stencil_pass_operation = StencilOperation::Replace;
+                face.read_mask = 255;
+                face.write_mask = 255;
+            }
+            writer.back_face_stencil.write_mask = 0;
+            let writer = device.new_depth_stencil_state(&writer);
+            let readers = [1, 0].map(|mask| {
+                let mut reader = DepthStencilDescriptor::default();
+                for face in [
+                    &mut reader.front_face_stencil,
+                    &mut reader.back_face_stencil,
+                ] {
+                    face.stencil_compare_function = CompareFunction::Equal;
+                    face.read_mask = mask;
+                    face.write_mask = 255;
+                }
+                device.new_depth_stencil_state(&reader)
+            });
+            let mut buffers = Buffers::new(&device);
+            let (positions, colors) = vertices(&device, &mut buffers);
+            let color = target(
+                &device,
+                PixelFormat::RGBA8Unorm,
+                TextureUsage::RENDER_TARGET,
+            );
+            let stencil = target(&device, PixelFormat::Stencil8, TextureUsage::RENDER_TARGET);
+            let queue = device.new_command_queue(4).expect("a queue");
+            let cb = queue.command_buffer().expect("a command buffer");
+            let mut pass = pass(&color, Some(&stencil));
+            pass.color_attachments[0].store_action = crate::StoreAction::Store;
+            let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
+
+            for (y, winding) in [
+                (0, Winding::CounterClockwise),
+                (SIDE / 2, Winding::Clockwise),
+            ] {
+                let mut encoder = cb.render_command_encoder(&pass).expect("a render encoder");
+                draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
+                draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
+                encoder.set_front_facing_winding(winding);
+                encoder.set_stencil_reference_value(1);
+                for x in 0..SIDE {
+                    encoder.set_scissor_rect(ScissorRect {
+                        x: u64::from(x),
+                        y: u64::from(y),
+                        width: 1,
+                        height: u64::from(SIDE / 2),
+                    });
+                    for (step, (pipeline, tests)) in
+                        [(&mark, &writer), (&plain, &readers[x as usize % 2])]
+                            .into_iter()
+                            .enumerate()
+                    {
+                        draw(encoder.set_render_pipeline_state(pipeline));
+                        draw(encoder.set_depth_stencil_state(Some(tests)));
+                        draw(encoder.draw_primitives(PrimitiveType::Triangle, 6, 3, 1, 0));
+                        let n = 2 * x as usize + step + 1;
+                        assert_eq!(
+                            encoder.stencil_face_commands(),
+                            [n, n, n + 1],
+                            "{name}: ({x}, {y}), step {step}"
+                        );
+                    }
+                }
+                encoder.end_encoding();
+                pass.color_attachments[0].load_action = crate::LoadAction::Load;
+            }
+            run(name, &cb);
+            let want = texels(|x, y| {
+                if y < SIDE / 2 || x % 2 == 1 {
+                    WHITE
+                } else {
+                    BLACK
+                }
+            });
+            assert_eq!(read(&color, 4), want, "{name}: RGBA bytes");
+        });
+    }
+
     /// Draw both windings in each column. Only the front face can pass in the upper half,
     /// only the back in the lower half. Each compares its reference against cleared stencil.
     #[test]
@@ -2063,11 +2163,11 @@ pub(crate) mod on_device {
     /// changed state: the depth write and compare of two states alike but for them, and the bias.
     /// Printed per draw where the kernel offers the counter (Linux), and held to no bound: what a
     /// draw and a setter cost is the device's and the validation layer's. What holds on every
-    /// device: a state and bias set again unchanged after a draw leave the encoder nothing to
-    /// record at its next draw (no dynamic state marked since the draw), and set changed they
-    /// leave it the states that changed.
+    /// device: repeating both setters preserves the pending blend bit on an opaque pipeline.
+    /// Changing the depth state and bias adds exactly their two dirty bits.
     #[test]
     fn every_device_counts_a_depth_tested_draw_s_instructions() {
+        use crate::render_encoder::{BIAS, BLEND, DEPTH};
         use metal2vulkan_devtools::instructions::InstructionCounter;
         const DRAWS: u32 = 512;
         let Some(library) = examples() else {
@@ -2120,14 +2220,14 @@ pub(crate) mod on_device {
             encoder.set_depth_bias(0.0, 0.0, 0.0);
             assert_eq!(
                 encoder.unrecorded(),
-                0,
-                "{name}: a state and bias set again unchanged record nothing"
+                BLEND,
+                "{name}: only the opaque pipeline's blend constants remain pending"
             );
             draw(encoder.set_depth_stencil_state(Some(&states[1])));
             encoder.set_depth_bias(1.0, 0.0, 0.0);
-            assert_ne!(
+            assert_eq!(
                 encoder.unrecorded(),
-                0,
+                BLEND | DEPTH | BIAS,
                 "{name}: a state and bias set changed are recorded at the next draw"
             );
             draw(encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));

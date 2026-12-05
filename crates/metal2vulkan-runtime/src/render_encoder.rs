@@ -202,10 +202,10 @@ const MAX_VIEWPORTS: usize = 16;
 const VIEWPORT: u32 = 1;
 const CULL: u32 = 2;
 const FRONT: u32 = 4;
-const DEPTH: u32 = 8;
+pub(crate) const DEPTH: u32 = 8;
 const REFERENCE: u32 = 16;
-const BLEND: u32 = 32;
-const BIAS: u32 = 64;
+pub(crate) const BLEND: u32 = 32;
+pub(crate) const BIAS: u32 = 64;
 const STENCIL: u32 = 128;
 const LOCATIONS: u32 = 256;
 const SCISSOR: u32 = 512;
@@ -771,7 +771,7 @@ pub struct RenderCommandEncoder {
     /// The depth-stencil state's tests, Metal's default state's where none is set.
     tests: Tests,
     /// The tests the encoder last recorded, none before its first draw.
-    recorded: Option<Tests>,
+    recorded: RecordedTests,
     /// The viewports, the first `viewport_count` of them set (`setViewports:count:`).
     viewports: [Viewport; MAX_VIEWPORTS],
     viewport_count: usize,
@@ -931,7 +931,7 @@ impl CommandBuffer {
                     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
                     bias_commands: [0; 2],
                     hidden: false,
-                    recorded: None,
+                    recorded: RecordedTests::default(),
                     dirty: ALL,
                     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
                     clip_commands: [0; 2],
@@ -3176,8 +3176,7 @@ impl RenderCommandEncoder {
                 .map_or(&[][..], |(_, bit_draws)| bit_draws.draws());
             for at in 0..bit_draws.len().max(1) {
                 if let (Some(draw), Some((offset, _))) = (bit_draws.get(at), &bits) {
-                    record_tests(device, command, draw.tests, self.recorded, (true, true));
-                    self.recorded = Some(draw.tests);
+                    self.recorded.record(device, command, draw.tests, (true, true));
                     self.references.record(device, command, draw.reference);
                     if at > 0 {
                         let offset = *offset;
@@ -3965,8 +3964,7 @@ impl RenderCommandEncoder {
             // before the first draw. A draw whose tests are not dirty copies none of them.
             if dirty & (DEPTH | STENCIL) != 0 {
                 let parts = (dirty & DEPTH != 0, dirty & STENCIL != 0);
-                record_tests(device, command, self.tests, self.recorded, parts);
-                self.recorded = Some(self.tests);
+                self.recorded.record(device, command, self.tests, parts);
             }
             if dirty & REFERENCE != 0 {
                 self.references
@@ -4229,6 +4227,11 @@ impl Drop for RenderCommandEncoder {
 
 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
 impl RenderCommandEncoder {
+    /// Stencil op, compare mask and write mask commands emitted by this encoder.
+    pub(crate) fn stencil_face_commands(&self) -> [usize; 3] {
+        self.recorded.commands
+    }
+
     /// The push bytes the encoder's last draw filled, which `tests::bicubic` reads its fields'
     /// words from.
     pub(crate) fn pushed(&self) -> &[u8] {
@@ -4243,58 +4246,105 @@ impl RenderCommandEncoder {
     }
 }
 
-/// Records the fields of `tests` that differ from `was`, the tests last recorded (every field
-/// where none were), of its depth part and of its stencil part where `parts` says so.
-///
-/// # Safety
-///
-/// `command` records; each state is dynamic in every render pipeline.
-unsafe fn record_tests(
-    device: &ash::Device,
-    command: vk::CommandBuffer,
-    t: Tests,
-    was: Option<Tests>,
-    (depth, stencil): (bool, bool),
-) {
-    let both = [vk::StencilFaceFlags::FRONT, vk::StencilFaceFlags::BACK];
-    // SAFETY: by the caller.
-    unsafe {
-        if depth {
-            if was.is_none_or(|w| w.depth_test != t.depth_test) {
-                device.cmd_set_depth_test_enable(command, t.depth_test);
+#[derive(Default)]
+struct RecordedTests {
+    last: Option<Tests>,
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    commands: [usize; 3],
+}
+
+impl RecordedTests {
+    /// Record the changed fields, including both faces before the first draw.
+    ///
+    /// # Safety
+    ///
+    /// `command` records and each state is dynamic in every render pipeline.
+    unsafe fn record(
+        &mut self,
+        device: &ash::Device,
+        command: vk::CommandBuffer,
+        t: Tests,
+        (depth, stencil): (bool, bool),
+    ) {
+        let was = self.last.replace(t);
+        // SAFETY: by the caller.
+        unsafe {
+            if depth {
+                if was.is_none_or(|w| w.depth_test != t.depth_test) {
+                    device.cmd_set_depth_test_enable(command, t.depth_test);
+                }
+                if was.is_none_or(|w| w.depth_write != t.depth_write) {
+                    device.cmd_set_depth_write_enable(command, t.depth_write);
+                }
+                if was.is_none_or(|w| w.depth_compare != t.depth_compare) {
+                    device.cmd_set_depth_compare_op(command, t.depth_compare);
+                }
             }
-            if was.is_none_or(|w| w.depth_write != t.depth_write) {
-                device.cmd_set_depth_write_enable(command, t.depth_write);
-            }
-            if was.is_none_or(|w| w.depth_compare != t.depth_compare) {
-                device.cmd_set_depth_compare_op(command, t.depth_compare);
+            if stencil {
+                if was.is_none_or(|w| w.stencil != t.stencil) {
+                    device.cmd_set_stencil_test_enable(command, t.stencil);
+                }
+                stencil_faces(
+                    t.faces,
+                    was,
+                    |f| (f.fail, f.pass, f.depth_fail, f.compare),
+                    |face, (fail, pass, depth_fail, compare)| {
+                        device.cmd_set_stencil_op(command, face, fail, pass, depth_fail, compare);
+                        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                        {
+                            self.commands[0] += 1;
+                        }
+                    },
+                );
+                stencil_faces(
+                    t.faces,
+                    was,
+                    |f| f.compare_mask,
+                    |face, mask| {
+                        device.cmd_set_stencil_compare_mask(command, face, mask);
+                        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                        {
+                            self.commands[1] += 1;
+                        }
+                    },
+                );
+                stencil_faces(
+                    t.faces,
+                    was,
+                    |f| f.write_mask,
+                    |face, mask| {
+                        device.cmd_set_stencil_write_mask(command, face, mask);
+                        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                        {
+                            self.commands[2] += 1;
+                        }
+                    },
+                );
             }
         }
-        if stencil {
-            if was.is_none_or(|w| w.stencil != t.stencil) {
-                device.cmd_set_stencil_test_enable(command, t.stencil);
-            }
-            for (at, face) in both.iter().enumerate() {
-                let f = &t.faces[at];
-                let old = was.map(|w| w.faces[at]);
-                let ops = |f: &Face| (f.fail, f.pass, f.depth_fail, f.compare);
-                if old.is_none_or(|o| ops(&o) != ops(f)) {
-                    device.cmd_set_stencil_op(
-                        command,
-                        *face,
-                        f.fail,
-                        f.pass,
-                        f.depth_fail,
-                        f.compare,
-                    );
-                }
-                if old.is_none_or(|o| o.compare_mask != f.compare_mask) {
-                    device.cmd_set_stencil_compare_mask(command, *face, f.compare_mask);
-                }
-                if old.is_none_or(|o| o.write_mask != f.write_mask) {
-                    device.cmd_set_stencil_write_mask(command, *face, f.write_mask);
-                }
-            }
+    }
+}
+
+/// Combine equal changes to one field while preserving independent face updates.
+fn stencil_faces<T: Eq + Copy>(
+    faces: [Face; 2],
+    old: Option<Tests>,
+    field: impl Fn(Face) -> T,
+    mut set: impl FnMut(vk::StencilFaceFlags, T),
+) {
+    let [front, back] = faces.map(&field);
+    let front_changed = old.is_none_or(|was| field(was.faces[0]) != front);
+    let back_changed = old.is_none_or(|was| field(was.faces[1]) != back);
+    let f = vk::StencilFaceFlags::FRONT;
+    let b = vk::StencilFaceFlags::BACK;
+    if front_changed && back_changed && front == back {
+        set(f | b, front);
+    } else {
+        if front_changed {
+            set(f, front);
+        }
+        if back_changed {
+            set(b, back);
         }
     }
 }
@@ -4310,7 +4360,7 @@ struct RecordedReferences {
 impl RecordedReferences {
     /// # Safety
     ///
-    /// As [`record_tests`].
+    /// As [`RecordedTests::record`].
     unsafe fn record(&mut self, device: &ash::Device, command: vk::CommandBuffer, pair: [u32; 2]) {
         let old = self.last.replace(pair);
         if old == Some(pair) {
@@ -4340,7 +4390,7 @@ impl RecordedReferences {
 
     /// # Safety
     ///
-    /// As [`record_tests`].
+    /// As [`RecordedTests::record`].
     unsafe fn set(
         &mut self,
         device: &ash::Device,
