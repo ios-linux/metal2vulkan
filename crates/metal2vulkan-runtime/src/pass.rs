@@ -902,12 +902,14 @@ impl Pass {
         command: vk::CommandBuffer,
         resumed: bool,
     ) {
-        let colors: Vec<vk::RenderingAttachmentInfo> = (self.colors.iter())
-            .map(|c| {
-                c.as_ref()
-                    .map_or_else(Default::default, |t| t.info(resumed))
-            })
-            .collect();
+        // Pass::check builds these slots from the fixed-size Metal descriptor, holes included.
+        let mut slots = [vk::RenderingAttachmentInfo::default(); MAX_COLOR_ATTACHMENTS];
+        let colors = &mut slots[..self.colors.len()];
+        for (slot, target) in colors.iter_mut().zip(&self.colors) {
+            if let Some(target) = target {
+                *slot = target.info(resumed);
+            }
+        }
         let depth = self.depth.as_ref().map(|t| t.info(resumed));
         let stencil = self.stencil.as_ref().map(|t| t.info(resumed));
         let [width, height] = self.reach;
@@ -917,7 +919,7 @@ impl Pass {
                 extent: vk::Extent2D { width, height },
             })
             .layer_count(self.layers)
-            .color_attachments(&colors);
+            .color_attachments(colors);
         if let Some(depth) = &depth {
             info = info.depth_attachment(depth);
         }

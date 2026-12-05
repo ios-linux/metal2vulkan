@@ -258,6 +258,57 @@ mod on_device {
         assert_eq!(command_buffer.error(), None, "{name}");
     }
 
+    /// A clear in the last colour slot survives a narrower pass and a sparse load.
+    #[test]
+    fn every_device_preserves_sparse_color_slots_across_passes() {
+        each_device("sparse_color_slots", |name, _, device| {
+            device
+                .grant_indices(IndexClass::Texture, 4096, 2)
+                .expect("a grant");
+            let target = |index| {
+                texture(
+                    &device,
+                    TextureType::Type2D,
+                    PixelFormat::RGBA8Unorm,
+                    [5, 3],
+                    1,
+                    TextureUsage::RENDER_TARGET,
+                    Some(index),
+                )
+            };
+            let low = target(4096);
+            let high = target(4097);
+            let mut wide = RenderPassDescriptor::default();
+            let last = wide.color_attachments.len() - 1;
+            for (slot, texture, clear) in [
+                (0, &low, ClearColor::new(1.0, 0.0, 0.0, 1.0)),
+                (last, &high, ClearColor::new(0.0, 1.0, 0.0, 0.0)),
+            ] {
+                let color = &mut wide.color_attachments[slot];
+                color.texture = Some(texture.clone());
+                color.load_action = LoadAction::Clear;
+                color.store_action = StoreAction::Store;
+                color.clear_color = clear;
+            }
+            let mut narrow = RenderPassDescriptor::default();
+            narrow.color_attachments[0] = wide.color_attachments[0].clone();
+            narrow.color_attachments[0].clear_color = ClearColor::new(0.0, 0.0, 1.0, 1.0);
+            let mut sparse = RenderPassDescriptor::default();
+            sparse.color_attachments[last] = wide.color_attachments[last].clone();
+            sparse.color_attachments[last].load_action = LoadAction::Load;
+            let queue = device.new_command_queue(4).expect("a queue");
+            let cb = queue.command_buffer().expect("a command buffer");
+            for pass in [&wide, &narrow, &sparse] {
+                cb.render_command_encoder(pass)
+                    .unwrap_or_else(|error| panic!("{name}: {error}"))
+                    .end_encoding();
+            }
+            run(name, &cb);
+            assert_eq!(read(&low, 0, 0, 4), filled(&[0, 0, 255, 255], 15), "{name}");
+            assert_eq!(read(&high, 0, 0, 4), filled(&[0, 255, 0, 0], 15), "{name}");
+        });
+    }
+
     /// Clears and stores land, loads keep, the area cuts, a slice of an array is its own; a pass
     /// alone is one submission, three barriers and one pass where an attachment moves (a
     /// shader-read texture's), and one barrier, its command buffer's end, where every attachment
