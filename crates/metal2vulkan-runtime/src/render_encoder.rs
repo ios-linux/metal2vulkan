@@ -3102,6 +3102,9 @@ impl RenderCommandEncoder {
             if bind {
                 core.device
                     .cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, pipeline);
+                if !uses_blend_constants {
+                    building.blend_constants = None;
+                }
                 // A discarding pipeline's one dynamic state of its own, which a bind of any other
                 // pipeline leaves undefined.
                 if discards {
@@ -3320,8 +3323,9 @@ impl RenderCommandEncoder {
             building.assembly = None;
             building.bias_enabled = None;
             building.bias_factors = None;
+            building.blend_constants = None;
             self.references.last = None;
-            self.dirty |= VIEWPORT | SCISSOR | CULL | FRONT | REFERENCE | BIAS;
+            self.dirty |= VIEWPORT | SCISSOR | CULL | FRONT | REFERENCE | BIAS | BLEND;
         }
         // After a draw by bits, the push bytes keep every fragment again, and the next draw
         // records the encoder's tests and reference where they differ from the last draw's.
@@ -3995,14 +3999,18 @@ impl RenderCommandEncoder {
                 self.references
                     .record(device, command, self.stencil_reference);
             }
+            let building = self.building.as_mut().expect("an open render encoder");
             if uses_blend_constants && dirty & BLEND != 0 {
-                device.cmd_set_blend_constants(command, &self.blend_color);
-                #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-                {
-                    self.blend_commands += 1;
+                let bits = self.blend_color.map(f32::to_bits);
+                if building.blend_constants != Some(bits) {
+                    device.cmd_set_blend_constants(command, &self.blend_color);
+                    building.blend_constants = Some(bits);
+                    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                    {
+                        self.blend_commands += 1;
+                    }
                 }
             }
-            let building = self.building.as_mut().expect("an open render encoder");
             let topology_changed = building
                 .assembly
                 .is_none_or(|(previous, _)| previous != topology);
@@ -4128,8 +4136,9 @@ impl RenderCommandEncoder {
         building.assembly = None;
         building.bias_enabled = None;
         building.bias_factors = None;
+        building.blend_constants = None;
         self.references.last = None;
-        self.dirty |= VIEWPORT | SCISSOR | CULL | FRONT | REFERENCE | BIAS;
+        self.dirty |= VIEWPORT | SCISSOR | CULL | FRONT | REFERENCE | BIAS | BLEND;
         let recorded = record(building, core);
         // SAFETY: the command buffer records outside any rendering and keeps each attachment's
         // texture until it retires; each attachment stays in the layout the pass renders it in,
@@ -4277,6 +4286,15 @@ impl RenderCommandEncoder {
     /// Stencil op, compare mask and write mask commands emitted by this encoder.
     pub(crate) fn stencil_face_commands(&self) -> [usize; 3] {
         self.recorded.commands
+    }
+
+    /// Restore unconditional emission for a dirty blend color in the reference render.
+    #[cfg(all(feature = "experimental-gpu-tests", m2v_cpu_icd))]
+    pub(crate) fn forget_recorded_blend_constants(&mut self) {
+        self.building
+            .as_mut()
+            .expect("an open render encoder")
+            .blend_constants = None;
     }
 
     /// Restore unconditional emission for a dirty viewport in the reference render.

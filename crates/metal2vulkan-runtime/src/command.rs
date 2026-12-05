@@ -281,6 +281,8 @@ pub(crate) struct Building {
     /// Last recorded depth bias enable and factor bits (constant, clamp, slope).
     pub(crate) bias_enabled: Option<bool>,
     pub(crate) bias_factors: Option<[u32; 3]>,
+    /// Bit patterns of the dynamic blend constants last established in this segment.
+    pub(crate) blend_constants: Option<[u32; 4]>,
     /// Primitive topology and restart enable last recorded in this segment.
     pub(crate) assembly: Option<(vk::PrimitiveTopology, bool)>,
     /// Index buffer, resolved byte offset and type last bound in this segment's command buffer.
@@ -545,6 +547,7 @@ impl CommandBuffer {
                         assembly: None,
                         bias_enabled: None,
                         bias_factors: None,
+                        blend_constants: None,
                         index_binding: None,
                         vertex: Vec::new(),
                         tally: Tally::default(),
@@ -1185,6 +1188,7 @@ impl Building {
         self.assembly = None;
         self.bias_enabled = None;
         self.bias_factors = None;
+        self.blend_constants = None;
         self.index_binding = None;
         self.vertex.clear();
         Ok(command)

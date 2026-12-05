@@ -1982,6 +1982,87 @@ pub(crate) mod on_device {
         });
     }
 
+    #[cfg(all(feature = "experimental-gpu-tests", m2v_cpu_icd))]
+    #[test]
+    fn every_device_reuses_blend_constants_across_render_passes() {
+        use metal2vulkan::metal::BlendFactor;
+
+        let library = examples().expect("the runtime examples fixture");
+        let plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        let mut tinted = plain.clone();
+        let attachment = tinted.color_attachments[0].as_mut().expect("color zero");
+        attachment.blending_enabled = true;
+        attachment.source_rgb_blend_factor = BlendFactor::BlendColor;
+        each_device("blend_constants_across_render_passes", |name, _, device| {
+            let plain = state(name, &device, &plain);
+            let tinted = state(name, &device, &tinted);
+            let mut buffers = Buffers::new(&device);
+            let (positions, colors) = vertices(&device, &mut buffers);
+            let queue = device.new_command_queue(2).expect("a queue");
+            let render = |fresh: bool| {
+                let color = target(
+                    &device,
+                    PixelFormat::RGBA8Unorm,
+                    TextureUsage::RENDER_TARGET,
+                );
+                let mut pass = pass(&color, None);
+                let cb = queue.command_buffer().expect("a command buffer");
+                let event = device.new_event().expect("an event");
+                let mut total = 0;
+                for x in 0..SIDE {
+                    if x > 0 && (fresh || x == 4) {
+                        cb.encode_signal_event(&event, u64::from(x)).unwrap();
+                    }
+                    let mut encoder = cb.render_command_encoder(&pass).expect("a render encoder");
+                    let pipeline = if x == 2 { &plain } else { &tinted };
+                    encoder.set_render_pipeline_state(pipeline).unwrap();
+                    encoder.set_vertex_buffer(Some(&positions), 0, 0).unwrap();
+                    encoder.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
+                    match x {
+                        0..=4 => encoder.set_blend_color(0.0, 1.0, 0.0, 1.0),
+                        5 => encoder.set_blend_color(0.0, 0.0, 1.0, 1.0),
+                        _ => {} // Each encoder starts with Metal's zero blend color.
+                    }
+                    encoder.set_scissor_rect(ScissorRect {
+                        x: u64::from(x),
+                        y: 0,
+                        width: 1,
+                        height: u64::from(SIDE),
+                    });
+                    encoder
+                        .draw_primitives(PrimitiveType::Triangle, 6, 3, 1, 0)
+                        .unwrap();
+                    let expected = if fresh {
+                        x != 2
+                    } else {
+                        matches!(x, 0 | 3..=6)
+                    };
+                    assert_eq!(
+                        encoder.blend_commands,
+                        usize::from(expected),
+                        "{name}: column {x}, fresh={fresh}"
+                    );
+                    total += encoder.blend_commands;
+                    encoder.end_encoding();
+                    pass.color_attachments[0].load_action = crate::LoadAction::Load;
+                }
+                run(name, &cb);
+                (total, read(&color, 4))
+            };
+            let (before, reference) = render(true);
+            let (after, pixels) = render(false);
+            assert_eq!((before, after), (7, 5), "{name}: blend commands");
+            assert_eq!(pixels, reference, "{name}: RGBA against fresh segments");
+            let expected = texels(|x, _| match x {
+                2 => WHITE,
+                5 => BLUE,
+                6 | 7 => BLACK,
+                _ => GREEN,
+            });
+            assert_eq!(pixels, expected, "{name}: RGBA bytes");
+        });
+    }
+
     /// Repeated setters on white triangles, with a static bind between dynamic draws.
     #[cfg(all(feature = "experimental-gpu-tests", m2v_cpu_icd))]
     #[test]
@@ -2018,6 +2099,7 @@ pub(crate) mod on_device {
                         let pipeline = if x == 2 { &plain } else { &tinted };
                         draw(encoder.set_render_pipeline_state(pipeline));
                         if force_dirty {
+                            encoder.forget_recorded_blend_constants();
                             // Restore the old setter's unconditional dirty bit with an
                             // intervening value that no draw consumes.
                             encoder.set_blend_color(1.0, 0.0, 0.0, 1.0);
