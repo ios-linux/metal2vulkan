@@ -2229,3 +2229,7 @@ impl Drop for CbInner {
         }
     }
 }
+
+#[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+#[path = "tests/retained_import.rs"]
+mod retained_import;

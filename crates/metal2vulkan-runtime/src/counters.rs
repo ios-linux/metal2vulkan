@@ -1945,6 +1945,7 @@ impl Counters {
         }
     }
 
+    /// Counts one segment that reuses a stored imported image for its leading upload.
     pub(crate) fn retained_import(&self) {
         self.atomics.retained_import_hits.fetch_add(1, Relaxed);
     }
@@ -3197,8 +3198,8 @@ pub struct Metrics {
     /// Leading imported buffer-to-image uploads cancelled because a full-subresource clear render
     /// pass was the segment's first use of the texture.
     pub over_copy_in_elided: u64,
-    /// Segment leading-upload requests satisfied by the preceding stored image. Enabled by
-    /// MTLVK_COPY_STATS=1. A later segment can still request the same batch upload.
+    /// Segment leading-upload requests satisfied by the preceding stored imported image.
+    /// A later segment in the same batch can still request an upload.
     pub retained_import_hits: u64,
     /// Of [`over_copy_bytes`](Self::over_copy_bytes), those of a texture whose buffer's bytes
     /// shaders reach are in Private memory ([`MemoryClass::Private`], `MTLStorageModePrivate`),
