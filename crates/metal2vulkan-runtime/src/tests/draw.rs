@@ -339,7 +339,8 @@ pub(crate) mod on_device {
     }
 
     /// Triangles land where Metal's clip space puts them, through a scissor rectangle and a
-    /// viewport; the pass is three barriers, no pipeline made and no byte copied.
+    /// viewport. A changed clip records only its scissor, an equivalent clip records neither
+    /// command, and the pass needs one barrier, no new pipeline and no copy.
     #[test]
     fn every_device_draws_triangles_where_metal_puts_them() {
         let Some(library) = examples() else {
@@ -387,6 +388,17 @@ pub(crate) mod on_device {
                 index_type: IndexType::UInt16,
             };
             draw(encoder.draw_indexed_primitives(PrimitiveType::Triangle, 3, indexed, 1, 0, 0));
+            assert_eq!(encoder.clip_commands, [1, 2], "{name}: only the clip changed");
+            // The plural setter cuts this oversized rectangle to the same bottom-right quarter.
+            draw(encoder.set_scissor_rects(&[ScissorRect {
+                x: 4,
+                y: 4,
+                width: u64::MAX,
+                height: u64::MAX,
+            }]));
+            // The green triangle covers only the top half, outside that clip.
+            draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+            assert_eq!(encoder.clip_commands, [1, 2], "{name}: repeated effective clip");
             // The whole target in white, through the bottom-left quarter's viewport, which cuts
             // it to its pixels.
             encoder.set_scissor_rect(ScissorRect {
@@ -405,6 +417,7 @@ pub(crate) mod on_device {
             }));
             encoder.set_cull_mode(CullMode::None);
             draw(encoder.draw_primitives(PrimitiveType::Triangle, 6, 3, 1, 0));
+            assert_eq!(encoder.clip_commands, [2, 3], "{name}: viewport and clip");
             encoder.end_encoding();
             run(name, &command_buffer);
             let after = counters.metrics();
@@ -425,7 +438,7 @@ pub(crate) mod on_device {
                 _ => BLUE,
             });
             assert_eq!(read(&color, 4), want, "{name}: the texels");
-            println!("{name}: three draws in one pass, 1 barrier, no pipeline made");
+            println!("{name}: four draws in one pass, 1 barrier, no pipeline made");
         });
     }
 

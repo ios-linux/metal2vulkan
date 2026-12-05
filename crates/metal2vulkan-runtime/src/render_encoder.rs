@@ -208,7 +208,8 @@ const BLEND: u32 = 32;
 const BIAS: u32 = 64;
 const STENCIL: u32 = 128;
 const LOCATIONS: u32 = 256;
-const ALL: u32 = 511;
+const SCISSOR: u32 = 512;
+const ALL: u32 = 1023;
 
 /// An image the pass moved whole to the feedback layout, which its second barrier moves home.
 struct Moved {
@@ -802,6 +803,9 @@ pub struct RenderCommandEncoder {
     hidden: bool,
     /// The dynamic state to record before the next draw.
     dirty: u32,
+    /// Viewport and scissor commands emitted by this encoder, for the on-device draw test.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) clip_commands: [usize; 2],
     /// The topology and primitive restart the last draw set.
     topology: Option<(vk::PrimitiveTopology, bool)>,
     /// The pass's visibility result buffer and its `visibilityResultType`.
@@ -903,6 +907,8 @@ impl CommandBuffer {
                     hidden: false,
                     recorded: None,
                     dirty: ALL,
+                    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                    clip_commands: [0; 2],
                     topology: None,
                     visibility,
                     results: Results::default(),
@@ -1630,9 +1636,7 @@ impl RenderCommandEncoder {
     /// which Metal's validation stops, is cut to it, as plain Metal cuts it; the pass's load and
     /// store reach past it to 32-pixel rounding (`RenderPassDescriptor::render_target_width`).
     pub fn set_scissor_rect(&mut self, rect: ScissorRect) {
-        self.scissors[0] = self.cut(rect);
-        self.scissor_count = 1;
-        self.dirty |= VIEWPORT;
+        self.store_scissors(std::slice::from_ref(&rect));
     }
 
     /// `setCullMode:`. Metal's default culls nothing.
@@ -1960,12 +1964,23 @@ impl RenderCommandEncoder {
                 kind: DrawKind::Viewports,
             }));
         }
+        self.store_scissors(rects);
+        Ok(())
+    }
+
+    /// Stores the active rectangles cut to the render area. A count change can change which
+    /// viewports use rectangle zero even when every rectangle supplied has the same bounds.
+    fn store_scissors(&mut self, rects: &[ScissorRect]) {
+        let mut changed = self.scissor_count != rects.len();
         for (at, rect) in rects.iter().enumerate() {
-            self.scissors[at] = self.cut(*rect);
+            let cut = self.cut(*rect);
+            changed |= self.scissors[at] != cut;
+            self.scissors[at] = cut;
         }
         self.scissor_count = rects.len();
-        self.dirty |= VIEWPORT;
-        Ok(())
+        if changed {
+            self.dirty |= SCISSOR;
+        }
     }
 
     /// `setColorStoreAction:atIndex:`: the store action of the colour attachment at `index`, which
@@ -3822,8 +3837,12 @@ impl RenderCommandEncoder {
                     *at = vk_viewport(viewport);
                 }
                 device.cmd_set_viewport_with_count(command, &viewports[..count]);
+                #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                {
+                    self.clip_commands[0] += 1;
+                }
             }
-            if dirty & VIEWPORT != 0 || hidden != self.hidden {
+            if dirty & (VIEWPORT | SCISSOR) != 0 || hidden != self.hidden {
                 let mut scissors = [vk::Rect2D::default(); MAX_VIEWPORTS];
                 if !hidden {
                     for (at, scissor) in scissors[..count].iter_mut().enumerate() {
@@ -3831,6 +3850,10 @@ impl RenderCommandEncoder {
                     }
                 }
                 device.cmd_set_scissor_with_count(command, &scissors[..count]);
+                #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                {
+                    self.clip_commands[1] += 1;
+                }
                 self.hidden = hidden;
             }
             if dirty & CULL != 0 {
