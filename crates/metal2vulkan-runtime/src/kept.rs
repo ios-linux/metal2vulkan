@@ -254,12 +254,18 @@ pub(crate) struct ByKind {
     /// The attachment views the recording's passes rendered through: a texture evicts only a
     /// view no list holds.
     pub(crate) attachment_views: Kept<Arc<AttachmentView>>,
+    /// Recycled render-encoder scratch tables and buffers, kept empty between encoders and
+    /// recycled across both passes of a command buffer and command buffers of a queue.
+    pub(crate) render_scratch: Option<Box<crate::render_encoder::RenderScratch>>,
 }
 
 impl ByKind {
     /// Releases every object, keeping each list's capacity, within [`KEPT_BOUND`], for the next
     /// recording.
     pub(crate) fn clear(&mut self) {
+        if let Some(scratch) = &mut self.render_scratch {
+            scratch.trim();
+        }
         // Before the textures: a texture whose last hold is that list's frees its views as it drops.
         self.attachment_views.clear();
         self.buffers.clear();

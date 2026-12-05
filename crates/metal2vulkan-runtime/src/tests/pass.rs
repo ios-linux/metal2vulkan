@@ -454,7 +454,9 @@ mod on_device {
             }
 
             // A load and store keeps the texels; a clear cut to 2x1 reaches 32 pixels a side, cut
-            // to the 4x2 level: the whole level. Two passes, two barriers each, and no new view.
+            // to the 4x2 level: the whole level. Two passes on the same target coalesce the first
+            // pass's home barrier into the second pass's start barrier (4 barriers total instead
+            // of 5), and make no new view.
             let mut keep = RenderPassDescriptor::default();
             keep.color_attachments[0].texture = Some(colors.clone());
             keep.color_attachments[0].level = 1;
@@ -481,7 +483,7 @@ mod on_device {
                     after.barriers - before.barriers,
                     after.passes - before.passes,
                 ),
-                (1, 5, 2),
+                (1, 4, 2),
                 "{name}: submissions, barriers, passes"
             );
             assert_eq!(
@@ -907,6 +909,380 @@ mod on_device {
                 .end_encoding();
             run(name, &command_buffer);
             drop((colors, sampled, stencil, depth));
+        });
+    }
+
+    /// Back-to-back render passes in the same segment coalesce each pass's move-home barrier into
+    /// the following pass's start barrier—eliding `ATTACHMENT -> home -> ATTACHMENT` round-trips
+    /// on the same target and merging disjoint target moves into one `vkCmdPipelineBarrier2`—while
+    /// an event signal between passes settles the first pass's home barrier before splitting
+    /// segments. Also verifies recycled render-encoder scratch tables clear touched bindings
+    /// cleanly across consecutive passes and consecutive command buffers.
+    #[test]
+    fn every_device_coalesces_back_to_back_render_pass_barriers() {
+        use crate::MemoryClass;
+
+        each_device("pass_to_pass_barrier_coalesce", |name, _, device| {
+            let first = IndexClass::Texture.range().start;
+            (device.grant_indices(IndexClass::Texture, first, 3)).expect("a grant");
+            let read_render = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
+            let a = texture(
+                &device,
+                TextureType::Type2D,
+                PixelFormat::RGBA8Unorm,
+                [8, 8],
+                1,
+                read_render,
+                Some(first),
+            );
+            let b = texture(
+                &device,
+                TextureType::Type2D,
+                PixelFormat::RGBA8Unorm,
+                [8, 8],
+                1,
+                read_render,
+                Some(first + 1),
+            );
+            let at_home = texture(
+                &device,
+                TextureType::Type2D,
+                PixelFormat::RGBA8Unorm,
+                [8, 8],
+                1,
+                TextureUsage::RENDER_TARGET,
+                Some(first + 2),
+            );
+            let block = (device.take_block(MemoryClass::Shared, 1024)).expect("a Shared block");
+            let scratch_buf = (device.new_buffer(block.id, 0, 256, None)).expect("scratch_buf");
+            let queue = device.new_command_queue(4).expect("a queue");
+            let event = device.new_event().expect("an event");
+            let warmup = queue.command_buffer().expect("a command buffer");
+            warmup
+                .record_for_test(&[], |_, _| {})
+                .expect("a command buffer's commands");
+            run(name, &warmup);
+
+            let clear_pass = |target: &Texture, clear: ClearColor| {
+                let mut d = RenderPassDescriptor::default();
+                d.color_attachments[0].texture = Some(target.clone());
+                d.color_attachments[0].load_action = LoadAction::Clear;
+                d.color_attachments[0].store_action = StoreAction::Store;
+                d.color_attachments[0].clear_color = clear;
+                d
+            };
+            let load_pass = |target: &Texture| {
+                let mut d = RenderPassDescriptor::default();
+                d.color_attachments[0].texture = Some(target.clone());
+                d.color_attachments[0].load_action = LoadAction::Load;
+                d.color_attachments[0].store_action = StoreAction::Store;
+                d
+            };
+            let counters = device.counters();
+
+            // 1. Four back-to-back render passes on the same shader-read target `a`:
+            //    4 passes -> 4 pass_start + 1 final pass_home + 1 segment_end = 6 barriers
+            //    (down from 9), preserving the cleared red texels across elided transitions.
+            let red_clear = clear_pass(&a, ClearColor::new(1.0, 0.0, 0.0, 1.0));
+            let load_a = load_pass(&a);
+            settled(&device);
+            let before = counters.metrics();
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            {
+                let mut enc = command_buffer
+                    .render_command_encoder(&red_clear)
+                    .unwrap_or_else(|error| panic!("{name}: pass 1: {error}"));
+                enc.set_vertex_buffer(Some(&scratch_buf), 0, 0)
+                    .expect("vertex slot 0");
+                enc.set_fragment_buffer(Some(&scratch_buf), 0, 30)
+                    .expect("fragment slot 30");
+                enc.end_encoding();
+            }
+            for i in 0..3 {
+                let mut enc = command_buffer
+                    .render_command_encoder(&load_a)
+                    .unwrap_or_else(|error| panic!("{name}: load pass {i}: {error}"));
+                if i == 0 {
+                    assert!(
+                        matches!(
+                            enc.set_vertex_buffer_offset(0, 0),
+                            Err(Error::Refused(Refusal::NoBufferAtIndex { index: 0 }))
+                        ),
+                        "{name}: recycled scratch must clear vertex buffer slot 0 between passes"
+                    );
+                    assert!(
+                        matches!(
+                            enc.set_fragment_buffer_offset(0, 30),
+                            Err(Error::Refused(Refusal::NoBufferAtIndex { index: 30 }))
+                        ),
+                        "{name}: recycled scratch must clear fragment buffer slot 30 between passes"
+                    );
+                }
+                enc.end_encoding();
+            }
+            run(name, &command_buffer);
+            let after = counters.metrics();
+            assert_eq!(
+                (
+                    after.pass_start_barriers - before.pass_start_barriers,
+                    after.pass_home_barriers - before.pass_home_barriers,
+                    after.segment_end_barriers - before.segment_end_barriers,
+                    after.barriers - before.barriers,
+                    after.passes - before.passes,
+                ),
+                (4, 1, 1, 6, 4),
+                "{name}: four passes on same target coalesce 9 -> 6 barriers"
+            );
+            assert_eq!(
+                read(&a, 0, 0, 4),
+                filled(&[255, 0, 0, 255], 64),
+                "{name}: load passes preserve cleared red target"
+            );
+
+            // 2. Disjoint targets `a` -> `b` -> `at_home` in one segment:
+            //    `a`'s home joins `b`'s start; `b`'s home joins `at_home`'s start (empty `away`);
+            //    `at_home` owes its end barrier to segment end => 0 pass_home, 4 total barriers.
+            let green_a = clear_pass(&a, ClearColor::new(0.0, 1.0, 0.0, 1.0));
+            let blue_b = clear_pass(&b, ClearColor::new(0.0, 0.0, 1.0, 1.0));
+            let white_home = clear_pass(&at_home, ClearColor::new(1.0, 1.0, 1.0, 1.0));
+            settled(&device);
+            let before = counters.metrics();
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            {
+                let mut enc = command_buffer
+                    .render_command_encoder(&green_a)
+                    .unwrap_or_else(|error| panic!("{name}: green a: {error}"));
+                enc.set_vertex_buffer(Some(&scratch_buf), 0, 0)
+                    .expect("vertex slot 0");
+                enc.end_encoding();
+            }
+            command_buffer
+                .render_command_encoder(&blue_b)
+                .unwrap_or_else(|error| panic!("{name}: blue b: {error}"))
+                .end_encoding();
+            command_buffer
+                .render_command_encoder(&white_home)
+                .unwrap_or_else(|error| panic!("{name}: white home: {error}"))
+                .end_encoding();
+            run(name, &command_buffer);
+            let after = counters.metrics();
+            assert_eq!(
+                (
+                    after.pass_start_barriers - before.pass_start_barriers,
+                    after.pass_home_barriers - before.pass_home_barriers,
+                    after.segment_end_barriers - before.segment_end_barriers,
+                    after.barriers - before.barriers,
+                ),
+                (3, 0, 1, 4),
+                "{name}: disjoint a -> b -> at_home passes coalesce 6 -> 4 barriers"
+            );
+            assert_eq!(read(&a, 0, 0, 4), filled(&[0, 255, 0, 255], 64), "{name}: a green");
+            assert_eq!(read(&b, 0, 0, 4), filled(&[0, 0, 255, 255], 64), "{name}: b blue");
+            assert_eq!(
+                read(&at_home, 0, 0, 4),
+                filled(&[255, 255, 255, 255], 64),
+                "{name}: at_home white"
+            );
+
+            // 3. Segment split safety: an event signal between passes settles pass 1's home
+            //    barrier into segment 1 before opening segment 2 for pass 2. Also checks
+            //    cross-command-buffer recycled scratch isolation.
+            let cyan_a = clear_pass(&a, ClearColor::new(0.0, 1.0, 1.0, 1.0));
+            let yellow_b = clear_pass(&b, ClearColor::new(1.0, 1.0, 0.0, 1.0));
+            settled(&device);
+            let before = counters.metrics();
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            {
+                let mut enc = command_buffer
+                    .render_command_encoder(&cyan_a)
+                    .unwrap_or_else(|error| panic!("{name}: cyan a: {error}"));
+                assert!(
+                    matches!(
+                        enc.set_vertex_buffer_offset(0, 0),
+                        Err(Error::Refused(Refusal::NoBufferAtIndex { index: 0 }))
+                    ),
+                    "{name}: recycled scratch must clear bindings across command buffers"
+                );
+                enc.end_encoding();
+            }
+            command_buffer
+                .encode_signal_event(&event, 1)
+                .expect("a signal");
+            command_buffer
+                .render_command_encoder(&yellow_b)
+                .unwrap_or_else(|error| panic!("{name}: yellow b: {error}"))
+                .end_encoding();
+            run(name, &command_buffer);
+            let after = counters.metrics();
+            assert_eq!(
+                (
+                    after.pass_start_barriers - before.pass_start_barriers,
+                    after.pass_home_barriers - before.pass_home_barriers,
+                    after.segment_end_barriers - before.segment_end_barriers,
+                    after.barriers - before.barriers,
+                ),
+                (2, 2, 2, 6),
+                "{name}: signal between passes settles pass 1 home in segment 1"
+            );
+            assert_eq!(
+                read(&a, 0, 0, 4),
+                filled(&[0, 255, 255, 255], 64),
+                "{name}: split a cyan"
+            );
+            assert_eq!(
+                read(&b, 0, 0, 4),
+                filled(&[255, 255, 0, 255], 64),
+                "{name}: split b yellow"
+            );
+        });
+    }
+
+    /// A render pass immediately followed by a blit in the same segment coalesces the pass's
+    /// move-home barrier into the blit's leading barrier (collapsing `ATTACHMENT -> home ->
+    /// TRANSFER_SRC` directly), and an alternating pass -> blit -> pass -> blit chain coalesces
+    /// every intermediate closing barrier while preserving exact execution and memory ordering.
+    #[test]
+    fn every_device_coalesces_render_pass_closing_barrier_into_following_blit() {
+        use crate::{BufferLayout, MemoryClass, TexturePlace};
+
+        each_device("pass_to_blit_barrier_coalesce", |name, _, device| {
+            let first = IndexClass::Texture.range().start;
+            (device.grant_indices(IndexClass::Texture, first, 2)).expect("a grant");
+            let read_render = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
+            let a = texture(
+                &device,
+                TextureType::Type2D,
+                PixelFormat::RGBA8Unorm,
+                [8, 8],
+                1,
+                read_render,
+                Some(first),
+            );
+            let b = texture(
+                &device,
+                TextureType::Type2D,
+                PixelFormat::RGBA8Unorm,
+                [8, 8],
+                1,
+                read_render,
+                Some(first + 1),
+            );
+            let block = (device.take_block(MemoryClass::Shared, 1024)).expect("a Shared block");
+            let out = (device.new_buffer(block.id, 0, 256, None)).expect("out");
+            let queue = device.new_command_queue(4).expect("a queue");
+            let warmup = queue.command_buffer().expect("a command buffer");
+            warmup
+                .record_for_test(&[], |_, _| {})
+                .expect("a command buffer's commands");
+            run(name, &warmup);
+
+            let clear_pass = |target: &Texture, clear: ClearColor| {
+                let mut d = RenderPassDescriptor::default();
+                d.color_attachments[0].texture = Some(target.clone());
+                d.color_attachments[0].load_action = LoadAction::Clear;
+                d.color_attachments[0].store_action = StoreAction::Store;
+                d.color_attachments[0].clear_color = clear;
+                d
+            };
+            let packed = BufferLayout {
+                offset: 0,
+                bytes_per_row: 8 * 4,
+                bytes_per_image: 0,
+            };
+            let at = TexturePlace::default();
+            let size = [8, 8, 1];
+            let counters = device.counters();
+
+            // 1. Render pass clears `a` -> Blit `copy_from_texture(a -> b)`:
+            //    collapses `a: ATTACHMENT -> home -> TRANSFER_SRC` into the blit's start barrier.
+            let first_clear = clear_pass(&a, ClearColor::new(0.2, 0.4, 0.8, 1.0));
+            settled(&device);
+            let before = counters.metrics();
+            let closings = counters.closings();
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            command_buffer
+                .render_command_encoder(&first_clear)
+                .unwrap_or_else(|error| panic!("{name}: clear a: {error}"))
+                .end_encoding();
+            let mut blit = command_buffer.blit_command_encoder().expect("a blit encoder");
+            blit.copy_from_texture(&a, at, size, &b, at)
+                .unwrap_or_else(|error| panic!("{name}: copy a -> b: {error}"));
+            blit.end_encoding();
+            run(name, &command_buffer);
+            let after = counters.metrics();
+            let closed = counters.closings();
+            assert_eq!(
+                (
+                    after.pass_start_barriers - before.pass_start_barriers,
+                    after.pass_home_barriers - before.pass_home_barriers,
+                    after.blit_barriers - before.blit_barriers,
+                    after.segment_end_barriers - before.segment_end_barriers,
+                    after.barriers - before.barriers,
+                    closed.0 - closings.0,
+                    closed.1 - closings.1,
+                ),
+                (1, 0, 2, 1, 4, 1, 1),
+                "{name}: render pass + copy_from_texture coalesce 5 -> 4 barriers"
+            );
+            assert_eq!(
+                read(&b, 0, 0, 4),
+                filled(&[51, 102, 204, 255], 64),
+                "{name}: blit copied cleared render target"
+            );
+
+            // 2. Alternating Pass 1 -> Blit 1 (`a -> out`) -> Pass 2 -> Blit 2 (`a -> b`):
+            //    every intermediate pass/blit closing joins the next command's leading barrier
+            //    => 2 pass_start + 0 pass_home + 3 blit + 1 segment_end = 6 barriers (down from 8).
+            let second_clear = clear_pass(&a, ClearColor::new(0.8, 0.2, 0.6, 1.0));
+            settled(&device);
+            let before = counters.metrics();
+            let closings = counters.closings();
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            command_buffer
+                .render_command_encoder(&first_clear)
+                .unwrap_or_else(|error| panic!("{name}: pass 1: {error}"))
+                .end_encoding();
+            let mut blit = command_buffer.blit_command_encoder().expect("blit 1");
+            blit.copy_from_texture_to_buffer(&a, at, size, &out, packed)
+                .unwrap_or_else(|error| panic!("{name}: blit 1: {error}"));
+            blit.end_encoding();
+            command_buffer
+                .render_command_encoder(&second_clear)
+                .unwrap_or_else(|error| panic!("{name}: pass 2: {error}"))
+                .end_encoding();
+            let mut blit = command_buffer.blit_command_encoder().expect("blit 2");
+            blit.copy_from_texture(&a, at, size, &b, at)
+                .unwrap_or_else(|error| panic!("{name}: blit 2: {error}"));
+            blit.end_encoding();
+            run(name, &command_buffer);
+            let after = counters.metrics();
+            let closed = counters.closings();
+            assert_eq!(
+                (
+                    after.pass_start_barriers - before.pass_start_barriers,
+                    after.pass_home_barriers - before.pass_home_barriers,
+                    after.blit_barriers - before.blit_barriers,
+                    after.segment_end_barriers - before.segment_end_barriers,
+                    after.barriers - before.barriers,
+                    closed.0 - closings.0,
+                    closed.1 - closings.1,
+                ),
+                (2, 0, 3, 1, 6, 2, 2),
+                "{name}: pass -> blit -> pass -> blit coalesces 8 -> 6 barriers"
+            );
+            let contents = out.contents().expect("a Shared buffer");
+            // SAFETY: the command buffer completed and `out` is 256 bytes of Shared memory.
+            let readback = unsafe { std::slice::from_raw_parts(contents.as_ptr(), 256) };
+            assert_eq!(
+                readback,
+                filled(&[51, 102, 204, 255], 64).as_slice(),
+                "{name}: blit 1 read back pass 1 before pass 2 cleared a"
+            );
+            assert_eq!(
+                read(&b, 0, 0, 4),
+                filled(&[204, 51, 153, 255], 64),
+                "{name}: blit 2 copied pass 2's clear of a"
+            );
         });
     }
 }

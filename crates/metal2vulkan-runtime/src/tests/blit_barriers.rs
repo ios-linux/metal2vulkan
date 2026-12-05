@@ -9,6 +9,7 @@ const UNDEFINED: vk::ImageLayout = vk::ImageLayout::UNDEFINED;
 const GENERAL: vk::ImageLayout = vk::ImageLayout::GENERAL;
 const READ_ONLY: vk::ImageLayout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
 const ATTACHMENT: vk::ImageLayout = vk::ImageLayout::ATTACHMENT_OPTIMAL;
+const FEEDBACK: vk::ImageLayout = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
 const TRANSFER_SRC: vk::ImageLayout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
 const TRANSFER_DST: vk::ImageLayout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
 
@@ -370,4 +371,135 @@ fn joined_rejects_partial_overlaps_mismatches_and_transfers() {
     );
     assert!(!joined(&[b_ro], &[a_dup, a_dup], &mut out));
     assert!(out.is_empty());
+}
+
+fn pass_back_barrier(
+    image: vk::Image,
+    subresource_range: vk::ImageSubresourceRange,
+    old_layout: vk::ImageLayout,
+    new_layout: vk::ImageLayout,
+) -> vk::ImageMemoryBarrier2<'static> {
+    vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+        .old_layout(old_layout)
+        .new_layout(new_layout)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(subresource_range)
+}
+
+#[test]
+fn joined_render_pass_closing_transitions_collapse_and_elide() {
+    let mut out = Vec::new();
+    let r = color_range(0, 1, 0, 1);
+
+    // 1. Back-to-back render passes on the same color attachment:
+    //    ATTACHMENT -> READ_ONLY + READ_ONLY -> ATTACHMENT => elided completely (0 image moves).
+    let pass_back = pass_back_barrier(img(1), r, ATTACHMENT, READ_ONLY);
+    let pass_away = away_barrier(
+        img(1),
+        r,
+        READ_ONLY,
+        ATTACHMENT,
+        vk::PipelineStageFlags2::ALL_COMMANDS,
+        vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+    );
+    assert!(joined(&[pass_back], &[pass_away], &mut out));
+    assert!(
+        out.is_empty(),
+        "no-op ATTACHMENT -> READ_ONLY -> ATTACHMENT round-trip elided"
+    );
+
+    // 2. Render pass followed by blit copy/readback:
+    //    ATTACHMENT -> READ_ONLY + READ_ONLY -> TRANSFER_SRC => direct ATTACHMENT -> TRANSFER_SRC.
+    let blit_src = away_barrier(
+        img(1),
+        r,
+        READ_ONLY,
+        TRANSFER_SRC,
+        vk::PipelineStageFlags2::COPY,
+        vk::AccessFlags2::TRANSFER_READ,
+    );
+    assert!(joined(&[pass_back], &[blit_src], &mut out));
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].image.as_raw(), img(1).as_raw());
+    assert_eq!(
+        (out[0].old_layout.as_raw(), out[0].new_layout.as_raw()),
+        (ATTACHMENT.as_raw(), TRANSFER_SRC.as_raw())
+    );
+    assert_eq!(
+        out[0].src_stage_mask.as_raw(),
+        vk::PipelineStageFlags2::ALL_COMMANDS.as_raw()
+    );
+    assert_eq!(
+        out[0].src_access_mask.as_raw(),
+        vk::AccessFlags2::MEMORY_WRITE.as_raw()
+    );
+    assert_eq!(
+        out[0].dst_stage_mask.as_raw(),
+        vk::PipelineStageFlags2::COPY.as_raw()
+    );
+    assert_eq!(
+        out[0].dst_access_mask.as_raw(),
+        vk::AccessFlags2::TRANSFER_READ.as_raw()
+    );
+
+    // 3. Feedback-loop pass followed by another render pass on the same single-mip/layer target:
+    //    FEEDBACK -> READ_ONLY + READ_ONLY -> ATTACHMENT => direct FEEDBACK -> ATTACHMENT.
+    let feedback_back = pass_back_barrier(img(1), r, FEEDBACK, READ_ONLY);
+    assert!(joined(&[feedback_back], &[pass_away], &mut out));
+    assert_eq!(out.len(), 1);
+    assert_eq!(
+        (out[0].old_layout.as_raw(), out[0].new_layout.as_raw()),
+        (FEEDBACK.as_raw(), ATTACHMENT.as_raw())
+    );
+
+    // 4. Multi-mip feedback-loop pass closing whole image + next pass targeting only mip 0:
+    //    partial overlap rejected so caller settles the whole-image move home first.
+    let feedback_whole = pass_back_barrier(img(1), color_range(0, 4, 0, 1), FEEDBACK, READ_ONLY);
+    assert!(!joined(&[feedback_whole], &[pass_away], &mut out));
+    assert!(out.is_empty());
+
+    // 5. Color + depth-stencil pass followed by a pass reusing depth-stencil and switching color:
+    //    depth-stencil elided; old color moves home and new color moves to attachment in one call.
+    let ds_range = range(
+        vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
+        0,
+        1,
+        0,
+        1,
+    );
+    let ds_back = pass_back_barrier(img(2), ds_range, ATTACHMENT, READ_ONLY);
+    let ds_away = away_barrier(
+        img(2),
+        ds_range,
+        READ_ONLY,
+        ATTACHMENT,
+        vk::PipelineStageFlags2::ALL_COMMANDS,
+        vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+    );
+    let next_color = away_barrier(
+        img(3),
+        r,
+        READ_ONLY,
+        ATTACHMENT,
+        vk::PipelineStageFlags2::ALL_COMMANDS,
+        vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+    );
+    assert!(joined(&[pass_back, ds_back], &[next_color, ds_away], &mut out));
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[0].image.as_raw(), img(3).as_raw());
+    assert_eq!(
+        (out[0].old_layout.as_raw(), out[0].new_layout.as_raw()),
+        (READ_ONLY.as_raw(), ATTACHMENT.as_raw())
+    );
+    assert_eq!(out[1].image.as_raw(), img(1).as_raw());
+    assert_eq!(
+        (out[1].old_layout.as_raw(), out[1].new_layout.as_raw()),
+        (ATTACHMENT.as_raw(), READ_ONLY.as_raw())
+    );
 }

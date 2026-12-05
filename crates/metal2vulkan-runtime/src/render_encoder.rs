@@ -496,32 +496,93 @@ enum Bound {
     Bytes(Placed, u32),
 }
 
+/// Maximum retained byte capacity for recycled push and parameter-block scratch vectors when a
+/// command buffer retires (`RenderScratch::trim`).
+const SCRATCH_BYTES_BOUND: usize = 4096;
+
 /// One function's argument tables: their objects borrowed from what the command buffer keeps
-/// (`crate::kept`).
+/// (`crate::kept`). Fixed-size arrays avoid per-pass heap allocations, and touched-slot bitmasks
+/// let [`clear`](Self::clear) reset only the slots actually written during the pass.
 struct Tables {
-    buffers: Vec<Bound>,
-    textures: Vec<Option<Lent<Texture>>>,
-    samplers: Vec<Option<Lent<SamplerState>>>,
+    buffers: [Bound; BUFFER_SLOTS as usize],
+    textures: [Option<Lent<Texture>>; TEXTURE_SLOTS as usize],
+    samplers: [Option<Lent<SamplerState>>; SAMPLER_SLOTS as usize],
+    touched_buffers: u32,
+    touched_textures: [u64; 2],
+    touched_samplers: u16,
     /// The textures bound that are over a buffer in an image of their own (`crate::over`).
     copied: u32,
 }
 
 impl Tables {
     fn new() -> Tables {
+        const {
+            assert!(BUFFER_SLOTS <= 32);
+            assert!(TEXTURE_SLOTS == 128);
+            assert!(SAMPLER_SLOTS <= 16);
+        }
         Tables {
-            buffers: vec![Bound::Empty; BUFFER_SLOTS as usize],
-            textures: vec![None; TEXTURE_SLOTS as usize],
-            samplers: vec![None; SAMPLER_SLOTS as usize],
+            buffers: [const { Bound::Empty }; BUFFER_SLOTS as usize],
+            textures: [const { None }; TEXTURE_SLOTS as usize],
+            samplers: [const { None }; SAMPLER_SLOTS as usize],
+            touched_buffers: 0,
+            touched_textures: [0; 2],
+            touched_samplers: 0,
             copied: 0,
         }
     }
 
-    /// Binds `texture` at `slot`, counting it where it is over a buffer in an image of its own.
+    /// Binds `bound` at buffer `slot`, marking the slot touched for [`clear`](Self::clear).
+    fn set_buffer(&mut self, slot: usize, bound: Bound) {
+        self.buffers[slot] = bound;
+        self.touched_buffers |= 1u32 << slot;
+    }
+
+    /// Binds `texture` at `slot`, counting it where it is over a buffer in an image of its own,
+    /// and marking the slot touched for [`clear`](Self::clear).
     fn set_texture(&mut self, slot: u32, texture: Option<Lent<Texture>>) {
-        let held = &mut self.textures[slot as usize];
+        let index = slot as usize;
+        let held = &mut self.textures[index];
         self.copied =
             self.copied - over::copied(held.as_deref()) + over::copied(texture.as_deref());
         *held = texture;
+        self.touched_textures[index >> 6] |= 1u64 << (index & 63);
+    }
+
+    /// Binds `sampler` at `slot`, marking the slot touched for [`clear`](Self::clear).
+    fn set_sampler(&mut self, slot: usize, sampler: Option<Lent<SamplerState>>) {
+        self.samplers[slot] = sampler;
+        self.touched_samplers |= 1u16 << slot;
+    }
+
+    /// Resets every slot written since the last clear, leaving untouched slots alone.
+    fn clear(&mut self) {
+        let mut buffers = self.touched_buffers;
+        while buffers != 0 {
+            let slot = buffers.trailing_zeros() as usize;
+            buffers &= buffers - 1;
+            self.buffers[slot] = Bound::Empty;
+        }
+        self.touched_buffers = 0;
+
+        for (word, bits) in self.touched_textures.iter_mut().enumerate() {
+            let mut mask = *bits;
+            while mask != 0 {
+                let slot = word * 64 + mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                self.textures[slot] = None;
+            }
+            *bits = 0;
+        }
+
+        let mut samplers = self.touched_samplers;
+        while samplers != 0 {
+            let slot = samplers.trailing_zeros() as usize;
+            samplers &= samplers - 1;
+            self.samplers[slot] = None;
+        }
+        self.touched_samplers = 0;
+        self.copied = 0;
     }
 
     /// The buffer bound at `slot`, where a buffer is.
@@ -557,6 +618,62 @@ impl Tables {
             }
             Some(Bound::Bytes(_, length)) => crate::encoder::bounds(u64::from(*length), 0),
             Some(Bound::Empty) | None => [0; 8],
+        }
+    }
+}
+
+/// Per-encoder scratch storage recycled across render passes of a command buffer and across
+/// command buffers of a queue (`crate::kept::ByKind::render_scratch`), eliminating per-pass heap
+/// allocations for argument tables, push bytes, spilled parameter blocks, vertex-binding facts,
+/// and color attachment lists.
+pub(crate) struct RenderScratch {
+    tables: [Tables; 2],
+    push: Vec<u8>,
+    blocks: [Vec<u8>; 2],
+    vertex: Vec<(u32, vk::Buffer, u64)>,
+    colors: Vec<Option<Target>>,
+}
+
+impl RenderScratch {
+    pub(crate) fn new() -> RenderScratch {
+        RenderScratch {
+            tables: [Tables::new(), Tables::new()],
+            push: Vec::new(),
+            blocks: [Vec::new(), Vec::new()],
+            vertex: Vec::new(),
+            colors: Vec::new(),
+        }
+    }
+
+    /// Clears every touched argument-table slot and scratch buffer while preserving vector
+    /// capacities for the next render pass.
+    pub(crate) fn clear(&mut self) {
+        self.tables[VERTEX].clear();
+        self.tables[FRAGMENT].clear();
+        self.push.clear();
+        self.blocks[VERTEX].clear();
+        self.blocks[FRAGMENT].clear();
+        self.vertex.clear();
+        self.colors.clear();
+    }
+
+    /// Releases oversized scratch capacities when a command buffer retires, keeping normal-sized
+    /// buffers warm for the queue's next command buffer.
+    pub(crate) fn trim(&mut self) {
+        self.clear();
+        if self.push.capacity() > SCRATCH_BYTES_BOUND {
+            self.push = Vec::new();
+        }
+        for block in &mut self.blocks {
+            if block.capacity() > SCRATCH_BYTES_BOUND {
+                *block = Vec::new();
+            }
+        }
+        if self.vertex.capacity() > crate::kept::KEPT_BOUND {
+            self.vertex = Vec::new();
+        }
+        if self.colors.capacity() > crate::pass::MAX_COLOR_ATTACHMENTS {
+            self.colors = Vec::new();
         }
     }
 }
@@ -766,8 +883,9 @@ pub struct RenderCommandEncoder {
     pass: Pass,
     /// The command buffer the pass records into.
     command: vk::CommandBuffer,
-    /// The vertex function's argument tables, then the fragment function's.
-    tables: [Tables; 2],
+    /// Recycled scratch holding the vertex and fragment argument tables (and retaining scratch
+    /// vector capacities between encoders).
+    scratch: Option<Box<RenderScratch>>,
     /// The state a draw draws through, borrowed from what the command buffer keeps
     /// (`crate::kept`): `base`, or its content for the buffers bound
     /// ([`RenderPipelineState::for_words`]).
@@ -902,19 +1020,27 @@ impl CommandBuffer {
         // SAFETY: the encoder holds `building`, whose device handle keeps the core, until it ends;
         // nothing uses the borrow after that, and a refused descriptor drops it with no use.
         let core = unsafe { Uncounted::of(building.device.core()) };
-        match begin(&mut building, &core, descriptor) {
+        let mut scratch = building.take_render_scratch();
+        let colors = std::mem::take(&mut scratch.colors);
+        match begin(&mut building, &core, descriptor, colors) {
             Ok((pass, command, visibility)) => {
                 let [width, height] = pass.area;
                 let raster = Raster {
                     positions: pass.positions.is_some(),
                     ..Raster::default()
                 };
+                let push = std::mem::take(&mut scratch.push);
+                let blocks = std::mem::take(&mut scratch.blocks);
+                let facts = Facts {
+                    vertex: std::mem::take(&mut scratch.vertex),
+                    ..Facts::default()
+                };
                 Ok(RenderCommandEncoder {
                     command_buffer: self.clone(),
                     core,
                     building: Some(building),
                     command,
-                    tables: [Tables::new(), Tables::new()],
+                    scratch: Some(scratch),
                     pipeline: None,
                     base: None,
                     words: 0,
@@ -971,16 +1097,17 @@ impl CommandBuffer {
                     moved: Vec::new(),
                     shadowed: Vec::new(),
                     shadow_slots: Vec::new(),
-                    facts: Facts::default(),
+                    facts,
                     declared: Declarations::default(),
-                    push: Vec::new(),
-                    blocks: [Vec::new(), Vec::new()],
+                    push,
+                    blocks,
                     push_filled: false,
                     dirty_offsets: [0; 2],
                     pass,
                 })
             }
             Err(error) => {
+                building.put_render_scratch(scratch);
                 self.close_encoder(building);
                 Err(error)
             }
@@ -995,8 +1122,9 @@ fn begin(
     building: &mut Building,
     core: &Arc<Core>,
     descriptor: &RenderPassDescriptor,
+    colors: Vec<Option<Target>>,
 ) -> Result<(Pass, vk::CommandBuffer, Option<Visibility>), Error> {
-    let pass = Pass::check(core, descriptor)?;
+    let pass = Pass::check(core, descriptor, colors)?;
     // The attachments, and where the pass resolves the resolve textures, which the pass writes:
     // a pass that resolves nothing walks no resolve.
     let resolves = || {
@@ -1145,6 +1273,14 @@ impl RenderCommandEncoder {
             .expect("an encoder holds its command buffer's recording until it ends")
     }
 
+    fn tables(&self) -> &[Tables; 2] {
+        &self
+            .scratch
+            .as_ref()
+            .expect("an encoder holds its scratch until it ends")
+            .tables
+    }
+
     /// The pipeline state or a binding changed: the next draw finds its facts and fills its push
     /// bytes again.
     fn changed(&mut self) {
@@ -1236,7 +1372,7 @@ impl RenderCommandEncoder {
                 continue;
             };
             if let Some(Bound::Buffer { buffer, offset }) =
-                self.tables[table].buffers.get(slot as usize)
+                self.tables()[table].buffers.get(slot as usize)
             {
                 let at = buffer.gpu_address().wrapping_add(*offset);
                 if mask > 3 && at & mask != 0 && at & 3 == 0 {
@@ -1305,10 +1441,15 @@ impl RenderCommandEncoder {
         let slot = slot(index)?;
         let bound = match buffer {
             Some(buffer) => {
+                let tables = &mut self
+                    .scratch
+                    .as_mut()
+                    .expect("an encoder holds its scratch until it ends")
+                    .tables;
                 if let Bound::Buffer {
                     buffer: held,
                     offset: at,
-                } = &mut self.tables[table].buffers[slot]
+                } = &mut tables[table].buffers[slot]
                 {
                     if held.address() == buffer.address() {
                         update_offset(at, offset, &mut self.dirty_offsets[table], slot);
@@ -1328,7 +1469,11 @@ impl RenderCommandEncoder {
             }
             None => Bound::Empty,
         };
-        self.tables[table].buffers[slot] = bound;
+        self.scratch
+            .as_mut()
+            .expect("an encoder holds its scratch until it ends")
+            .tables[table]
+            .set_buffer(slot, bound);
         self.changed();
         Ok(())
     }
@@ -1350,7 +1495,12 @@ impl RenderCommandEncoder {
 
     fn set_buffer_offset(&mut self, table: usize, offset: u64, index: u32) -> Result<(), Error> {
         let slot = slot(index)?;
-        match &mut self.tables[table].buffers[slot] {
+        let tables = &mut self
+            .scratch
+            .as_mut()
+            .expect("an encoder holds its scratch until it ends")
+            .tables;
+        match &mut tables[table].buffers[slot] {
             Bound::Buffer { offset: bound, .. } => {
                 update_offset(bound, offset, &mut self.dirty_offsets[table], slot);
                 Ok(())
@@ -1389,7 +1539,11 @@ impl RenderCommandEncoder {
         }
         let placed = self.building().write_ring_placed(bytes)?;
         // At most one chunk, 64 KiB.
-        self.tables[table].buffers[slot] = Bound::Bytes(placed, bytes.len() as u32);
+        self.scratch
+            .as_mut()
+            .expect("an encoder holds its scratch until it ends")
+            .tables[table]
+            .set_buffer(slot, Bound::Bytes(placed, bytes.len() as u32));
         self.changed();
         Ok(())
     }
@@ -1433,7 +1587,7 @@ impl RenderCommandEncoder {
         if index >= TEXTURE_SLOTS {
             return Err(Error::Refused(Refusal::TextureArgumentIndex { index }));
         }
-        let held = &self.tables[table].textures[index as usize];
+        let held = &self.tables()[table].textures[index as usize];
         if held.as_ref().map(Lent::address) == texture.map(Handle::address) {
             return Ok(());
         }
@@ -1452,7 +1606,11 @@ impl RenderCommandEncoder {
             }
             None => None,
         };
-        self.tables[table].set_texture(index, lent);
+        self.scratch
+            .as_mut()
+            .expect("an encoder holds its scratch until it ends")
+            .tables[table]
+            .set_texture(index, lent);
         self.changed();
         Ok(())
     }
@@ -1542,7 +1700,7 @@ impl RenderCommandEncoder {
         if index >= SAMPLER_SLOTS {
             return Err(Error::Refused(Refusal::SamplerArgumentIndex { index }));
         }
-        let held = &self.tables[table].samplers[index as usize];
+        let held = &self.tables()[table].samplers[index as usize];
         if clamps.is_none() && held.as_ref().map(Lent::address) == sampler.map(Handle::address) {
             return Ok(());
         }
@@ -1561,11 +1719,15 @@ impl RenderCommandEncoder {
             }
             None => None,
         };
-        let held = &self.tables[table].samplers[index as usize];
+        let held = &self.tables()[table].samplers[index as usize];
         if held.as_ref().map(Lent::address) == lent.as_ref().map(Lent::address) {
             return Ok(());
         }
-        self.tables[table].samplers[index as usize] = lent;
+        self.scratch
+            .as_mut()
+            .expect("an encoder holds its scratch until it ends")
+            .tables[table]
+            .set_sampler(index as usize, lent);
         self.push_filled = false;
         Ok(())
     }
@@ -2831,6 +2993,11 @@ impl RenderCommandEncoder {
         let index_buffer = index.map(|(buffer, ..)| buffer);
         if self.dirty_offsets != [0; 2] {
             self.facts.vertex_checked = false;
+            let tables = &self
+                .scratch
+                .as_ref()
+                .expect("an encoder holds its scratch until it ends")
+                .tables;
             let updated = self.facts.held
                 && self.push_filled
                 && matches!(call, Call::Direct { .. } | Call::Indexed { .. })
@@ -2844,7 +3011,7 @@ impl RenderCommandEncoder {
                         && update_offsets(
                             layout,
                             self.dirty_offsets,
-                            &self.tables,
+                            tables,
                             &mut self.facts.vertex,
                             &mut self.push,
                         )
@@ -2866,13 +3033,18 @@ impl RenderCommandEncoder {
         let compiled = &state.inner.compiled;
         let draws = &compiled.draws;
         if !self.facts.held {
+            let tables = &self
+                .scratch
+                .as_ref()
+                .expect("an encoder holds its scratch until it ends")
+                .tables;
             self.facts
-                .find(draws, &self.tables, &self.pass, &self.declared)?;
+                .find(draws, tables, &self.pass, &self.declared)?;
             // The Shared memory its bound slots write, once for the facts: the bindings are the
             // same until they change, which finds the facts again (`crate::coherence`).
             if self.facts.host {
                 if let Some(held) = (self.building.as_mut()).and_then(Building::coherence) {
-                    for range in shared_writes(draws, &self.tables, held.atom) {
+                    for range in shared_writes(draws, tables, held.atom) {
                         held.wrote(Some(range));
                     }
                 }
@@ -2903,11 +3075,16 @@ impl RenderCommandEncoder {
             // their own slots, so the encoder's bindings are neither read nor checked for it, and
             // the next draw checks them.
             let executes = matches!(call, Call::Commands { .. });
+            let tables = &self
+                .scratch
+                .as_ref()
+                .expect("an encoder holds its scratch until it ends")
+                .tables;
             let (mut nil, mut zero, mut whole) = (0, 0, 0);
             for &(_, table, value) in &draws.fields {
                 match value {
                     FieldValue::BufferAddress { slot, mask } => {
-                        match self.tables[table].buffers.get(slot as usize) {
+                        match tables[table].buffers.get(slot as usize) {
                             Some(Bound::Buffer { buffer, offset }) if !executes => {
                                 check_alignment(slot, mask, buffer, *offset)?
                             }
@@ -3005,7 +3182,7 @@ impl RenderCommandEncoder {
             && (draws.reads_unbound
                 || commands
                 || draws.writes_unbound
-                || self.tables.iter().any(|tables| tables.copied > 0)
+                || self.tables().iter().any(|tables| tables.copied > 0)
                 || self.declared.copied > 0
                 || building.overs_ahead());
         let each = reads.is_some()
@@ -3055,9 +3232,14 @@ impl RenderCommandEncoder {
                 let factors = (self.factors.as_ref()).map_or(0, |(buffer, offset)| {
                     buffer.gpu_address().wrapping_add(*offset)
                 });
+                let tables = &self
+                    .scratch
+                    .as_ref()
+                    .expect("an encoder holds its scratch until it ends")
+                    .tables;
                 fill_push(
                     (&mut self.push, &mut self.blocks),
-                    (&self.tables, self.facts.nil, factors),
+                    (tables, self.facts.nil, factors),
                     [self.alpha_test, self.viewport_count as u32],
                     (&self.moved, &self.shadow_slots, &self.pass),
                     state,
@@ -3546,7 +3728,7 @@ impl RenderCommandEncoder {
     fn attachment_reads(&self, draws: &Draws) -> Result<AttachmentReads, Error> {
         let core = &*self.core;
         let drawn = self.drawn(draws);
-        let tables = &self.tables;
+        let tables = self.tables();
         let mut found = AttachmentReads {
             reads: false,
             moves: Vec::new(),
@@ -3742,7 +3924,11 @@ impl RenderCommandEncoder {
             return Err(Error::Refused(Refusal::NoPipeline));
         };
         let draws = &state.inner.compiled.draws;
-        let tables = &self.tables;
+        let tables = &self
+            .scratch
+            .as_ref()
+            .expect("an encoder holds its scratch until it ends")
+            .tables;
         let factors = (self.factors.as_ref())
             .filter(|_| draws.patches)
             .map(|(buffer, _)| &**buffer);
@@ -3807,7 +3993,11 @@ impl RenderCommandEncoder {
             return Ok(());
         };
         let draws = &state.inner.compiled.draws;
-        let tables = &self.tables;
+        let tables = &self
+            .scratch
+            .as_ref()
+            .expect("an encoder holds its scratch until it ends")
+            .tables;
         let bound = (draws.buffers.iter()).map(|&(table, slot, access)| {
             (
                 tables[table].buffer(slot).and_then(|b| b.placement()),
@@ -3889,7 +4079,7 @@ impl RenderCommandEncoder {
             return false;
         };
         let draws = &state.inner.compiled.draws;
-        let tables = &self.tables;
+        let tables = self.tables();
         let managed = |buffer: &Arc<BufferInner>| buffer.managed_overs().is_some();
         let factors = (self.factors.as_ref())
             .filter(|_| draws.patches)
@@ -3910,10 +4100,15 @@ impl RenderCommandEncoder {
             return;
         };
         let draws = &state.inner.compiled.draws;
+        let tables = &self
+            .scratch
+            .as_ref()
+            .expect("an encoder holds its scratch until it ends")
+            .tables;
         (self.building.as_mut())
             .expect("an encoder holds its command buffer's recording until it ends")
             .overs_after(
-                slots(draws, &self.tables, &self.declared.each, true, true),
+                slots(draws, tables, &self.declared.each, true, true),
                 draws.writes_unbound || (commands && draws.writes_memory),
             );
     }
@@ -4180,7 +4375,6 @@ impl RenderCommandEncoder {
             return;
         };
         let core = &*self.core;
-        let later = [memory_barrier(Reach::Commands)];
         let looped = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
         let moved = &self.moved;
         let mut back = building.take_pass_barriers();
@@ -4205,11 +4399,11 @@ impl RenderCommandEncoder {
         // into the plane.
         let out = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
         let attachment = vk::ImageLayout::ATTACHMENT_OPTIMAL;
-        back.extend(
-            (self.pass.stand_ins())
-                .filter(|s| s.copy_out)
-                .map(|s| s.barrier(attachment, out)),
-        );
+        let mut has_stand_in_copies = false;
+        for s in self.pass.stand_ins().filter(|s| s.copy_out) {
+            back.push(s.barrier(attachment, out));
+            has_stand_in_copies = true;
+        }
         let device = &core.device;
         // SAFETY: the command buffer is inside the pass's rendering, which nothing else records
         // into while the encoder holds it, and keeps the query's pool until it retires.
@@ -4218,16 +4412,22 @@ impl RenderCommandEncoder {
             device.cmd_end_rendering(self.command);
         }
         self.copy_results(&mut building);
+        let mut has_resolve_copies = false;
         if self.pass.resolving {
-            for _ in self.pass.resolves() {
+            for r in self.pass.resolves() {
                 building.count(Metric::Resolves);
+                has_resolve_copies |= r.copy.is_some();
             }
         }
         if back.is_empty() {
             // Nothing moves home: the barrier that orders the pass before later commands is the
             // segment's next command's, or its end's.
             building.owe_pass();
-        } else {
+            building.put_pass_barriers(back);
+        } else if has_resolve_copies || has_stand_in_copies {
+            // Resolve and stand-in copy-outs run immediately below, so their move to
+            // TRANSFER_SRC_OPTIMAL cannot be deferred past those copies.
+            let later = [memory_barrier(Reach::Commands)];
             // SAFETY: the command buffer records outside any rendering; each attachment the
             // barrier moves is in the layout the pass rendered it in.
             unsafe {
@@ -4239,56 +4439,75 @@ impl RenderCommandEncoder {
                 );
             }
             building.count(Metric::PassHomeBarriers);
+            building.put_pass_barriers(back);
+        } else {
+            // Defer the pass's move-home barrier so an immediately following render pass or blit
+            // in the same segment joins it into a single `vkCmdPipelineBarrier2`.
+            building.close_pass_later(self.command, back);
         }
-        building.put_pass_barriers(back);
         // A resolve into a resolve image copies its render area into the buffer's bytes, at the
         // texture's pitch, after the barrier that moved the image home; the barrier that orders
         // the copy before later commands, and their reads of the bytes through the texture's
         // linear image, is owed.
-        let [width, height] = self.pass.reach;
-        let copies = (self.pass.resolving.then(|| self.pass.resolves()))
-            .into_iter()
-            .flatten()
-            .filter_map(|r| Some((r.attachment.image, r.copy.as_ref()?)));
-        for (image, copy) in copies {
-            let region = vk::BufferImageCopy {
-                image_extent: vk::Extent3D {
-                    width,
-                    height,
-                    depth: 1,
-                },
-                ..copy.region
-            };
-            let source = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
-            // SAFETY: the command buffer records outside any rendering and keeps the texture, and
-            // so the image and the buffer, until it retires; the image is in its home layout, and
-            // the region lies in the level and in the buffer, at a whole texel.
-            unsafe {
-                device.cmd_copy_image_to_buffer(self.command, image, source, copy.buffer, &[region])
-            };
-            (core.counters).resolve_copied(u64::from(width) * u64::from(height) * copy.texel);
-            building.owe_pass();
+        if has_resolve_copies {
+            let [width, height] = self.pass.reach;
+            let copies = (self.pass.resolves())
+                .filter_map(|r| Some((r.attachment.image, r.copy.as_ref()?)));
+            for (image, copy) in copies {
+                let region = vk::BufferImageCopy {
+                    image_extent: vk::Extent3D {
+                        width,
+                        height,
+                        depth: 1,
+                    },
+                    ..copy.region
+                };
+                let source = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+                // SAFETY: the command buffer records outside any rendering and keeps the texture,
+                // and so the image and the buffer, until it retires; the image is in its home
+                // layout, and the region lies in the level and in the buffer, at a whole texel.
+                unsafe {
+                    device.cmd_copy_image_to_buffer(
+                        self.command,
+                        image,
+                        source,
+                        copy.buffer,
+                        &[region],
+                    )
+                };
+                (core.counters).resolve_copied(u64::from(width) * u64::from(height) * copy.texel);
+                building.owe_pass();
+            }
         }
         // Each stand-in the pass stores from copies its render area into the plane, after the
         // barrier that moved it: a copy Metal does not make. The barrier that orders the copy
         // before later commands is owed.
-        for s in self.pass.stand_ins().filter(|s| s.copy_out) {
-            // SAFETY: the command buffer records outside any rendering and keeps the plane's
-            // texture, which holds the stand-in, until it retires; the stand-in is in the
-            // transfer source layout and the plane in its home layout, general; the region, the
-            // render area, lies in both, which are of one format.
-            unsafe {
-                device.cmd_copy_image(
-                    self.command,
-                    s.image,
-                    out,
-                    s.plane,
-                    vk::ImageLayout::GENERAL,
-                    &[s.region(self.pass.reach, false)],
-                )
-            };
-            (core.counters).plane_copied(false, s.bytes(self.pass.reach));
-            building.owe_pass();
+        if has_stand_in_copies {
+            for s in self.pass.stand_ins().filter(|s| s.copy_out) {
+                // SAFETY: the command buffer records outside any rendering and keeps the plane's
+                // texture, which holds the stand-in, until it retires; the stand-in is in the
+                // transfer source layout and the plane in its home layout, general; the region,
+                // the render area, lies in both, which are of one format.
+                unsafe {
+                    device.cmd_copy_image(
+                        self.command,
+                        s.image,
+                        out,
+                        s.plane,
+                        vk::ImageLayout::GENERAL,
+                        &[s.region(self.pass.reach, false)],
+                    )
+                };
+                (core.counters).plane_copied(false, s.bytes(self.pass.reach));
+                building.owe_pass();
+            }
+        }
+        if let Some(mut scratch) = self.scratch.take() {
+            scratch.push = std::mem::take(&mut self.push);
+            scratch.blocks = std::mem::take(&mut self.blocks);
+            scratch.vertex = std::mem::take(&mut self.facts.vertex);
+            scratch.colors = std::mem::take(&mut self.pass.colors);
+            building.put_render_scratch(scratch);
         }
         self.command_buffer.close_encoder(building);
     }
@@ -4301,6 +4520,10 @@ mod offset_tests;
 #[cfg(test)]
 #[path = "tests/feedback_barriers.rs"]
 mod feedback_barrier_tests;
+
+#[cfg(test)]
+#[path = "tests/render_scratch.rs"]
+mod scratch_tests;
 
 impl Drop for RenderCommandEncoder {
     fn drop(&mut self) {

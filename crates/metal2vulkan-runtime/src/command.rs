@@ -231,6 +231,16 @@ impl Owed {
     }
 }
 
+/// Which kind of command left a deferred closing barrier on [`Building::closing`], deciding how
+/// [`Building::settle`] records it and which metric bucket counts it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClosingKind {
+    /// A blit command's closing barrier (`crate::blit::close`, `Metric::BlitBarriers`).
+    Blit,
+    /// A render pass's move-home barrier (`Reach::Commands`, `Metric::PassHomeBarriers`).
+    Pass,
+}
+
 /// What a command buffer records until its commit; an open encoder holds it.
 pub(crate) struct Building {
     pub(crate) device: Device,
@@ -259,13 +269,14 @@ pub(crate) struct Building {
     /// between dispatches leaves them out unless the dispatch after it is indirect, so an
     /// indirect dispatch after such a write needs one that reaches them.
     args_unordered: bool,
-    /// The command buffer whose last blit left its end barrier unrecorded
-    /// ([`close_later`](Self::close_later)): joined with the first barrier of a blit or a render
-    /// pass that follows it ([`lead`](Self::lead)), else recorded alone before any other command
-    /// of that command buffer and at its segment's end.
-    closing: Option<vk::CommandBuffer>,
+    /// The command buffer whose last blit or render pass left its end barrier unrecorded
+    /// ([`close_later`](Self::close_later), [`close_pass_later`](Self::close_pass_later)): joined
+    /// with the first barrier of a blit or a render pass that follows it ([`lead`](Self::lead)),
+    /// else recorded alone before any other command of that command buffer and at its segment's
+    /// end.
+    closing: Option<(vk::CommandBuffer, ClosingKind)>,
     /// The moves home that end barrier holds beside its global memory barrier, none for a blit of
-    /// buffers alone; the list keeps its room from blit to blit.
+    /// buffers alone; the list keeps its room from command to command.
     closing_back: Vec<vk::ImageMemoryBarrier2<'static>>,
     /// Scratch image barriers reused across [`lead`](Self::lead) calls when joining `closing_back`
     /// with the following blit or render pass's leading image barriers.
@@ -1375,15 +1386,37 @@ impl Building {
         self.pass_barriers = barriers;
     }
 
+    /// Takes the recycled render-encoder scratch state kept on the command buffer's recycled
+    /// `Objects`, allocating it once on the first render pass of a queue's command buffer slot.
+    pub(crate) fn take_render_scratch(&mut self) -> Box<crate::render_encoder::RenderScratch> {
+        self.gpu
+            .kept
+            .render_scratch
+            .take()
+            .unwrap_or_else(|| Box::new(crate::render_encoder::RenderScratch::new()))
+    }
+
+    /// Clears and returns the render-encoder scratch state to the command buffer's recycled
+    /// `Objects` so the next render pass (and the next command buffer on the queue) reuses it
+    /// with zero heap allocations.
+    pub(crate) fn put_render_scratch(
+        &mut self,
+        mut scratch: Box<crate::render_encoder::RenderScratch>,
+    ) {
+        scratch.clear();
+        self.gpu.kept.render_scratch = Some(scratch);
+    }
+
     /// Records the first barrier of a blit or a render pass into `command`, from
     /// [`leading_command`](Self::leading_command), with nothing recorded since: one global memory
     /// barrier after every earlier command, which makes their writes visible to every later one
     /// ([`Reach::Commands`]), beside `away`, the moves of the images the command uses from their
-    /// layouts between commands, counted in `cause`. Where the last blit left its end barrier
-    /// ([`close_later`](Self::close_later)), the two are one call: this global memory barrier
-    /// reaches every command the end barrier's does, and its moves home join `away` ([`joined`]).
-    /// Where they do not join, the end barrier is recorded alone first. Where `bare` is false and
-    /// no blit left one, an empty `away` records nothing.
+    /// layouts between commands, counted in `cause`. Where the last blit or render pass left its
+    /// end barrier ([`close_later`](Self::close_later), [`close_pass_later`](Self::close_pass_later)),
+    /// the two are one call: this global memory barrier reaches every command the end barrier's
+    /// does, and its moves home join `away` ([`joined`]). Where they do not join, the end barrier
+    /// is recorded alone first. Where `bare` is false and no command left one, an empty `away`
+    /// records nothing.
     ///
     /// The caller records `command` outside any render pass, and each subresource `away` moves is
     /// in the layout its move starts from once any end barrier left has run.
@@ -1397,7 +1430,7 @@ impl Building {
         let mut joined_closing = false;
         let mut use_lead_images = false;
         let mut use_closing_back = false;
-        if let Some(closing) = self.closing.take() {
+        if let Some((closing, kind)) = self.closing.take() {
             if closing == command {
                 if self.closing_back.is_empty() {
                     joined_closing = true;
@@ -1410,12 +1443,12 @@ impl Building {
                 }
             }
             if !joined_closing {
-                self.closing = Some(closing);
+                self.closing = Some((closing, kind));
                 self.settle();
             }
             // It ends a blit of an image too, one global memory barrier in it.
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-            if joined_closing && !self.closing_back.is_empty() {
+            if joined_closing && kind == ClosingKind::Blit && !self.closing_back.is_empty() {
                 self.device.core().counters.closed(1);
             }
         }
@@ -1433,7 +1466,8 @@ impl Building {
         let dependency = vk::DependencyInfo::default()
             .memory_barriers(&earlier)
             .image_memory_barriers(images);
-        // SAFETY: the caller's contract; a joined move starts where the blit's copy left it.
+        // SAFETY: the caller's contract; a joined move starts where the prior blit or render pass
+        // left it.
         unsafe { (self.device.core().device).cmd_pipeline_barrier2(command, &dependency) };
         self.tally.count(cause);
     }
@@ -1451,21 +1485,55 @@ impl Building {
         back: &[vk::ImageMemoryBarrier2<'static>],
     ) {
         self.settle();
-        self.closing = Some(command);
+        self.closing = Some((command, ClosingKind::Blit));
         self.closing_back.clear();
         self.closing_back.extend_from_slice(back);
     }
 
-    /// Records the end barrier the last blit left ([`close_later`](Self::close_later)) alone,
-    /// where one is left, counted as a blit barrier.
+    /// Leaves the home barrier of a render pass just ended in `command` to the next command: one
+    /// global memory barrier that makes the pass's writes visible to every later command, beside
+    /// `back`, the moves of its attachments home. Joined with the first barrier of a render pass
+    /// or a blit that follows at once ([`lead`](Self::lead)); otherwise recorded alone, counted as
+    /// a pass home barrier, before any other command of the command buffer or at its segment's
+    /// end, so nothing runs between the pass and it.
+    pub(crate) fn close_pass_later(
+        &mut self,
+        command: vk::CommandBuffer,
+        back: Vec<vk::ImageMemoryBarrier2<'static>>,
+    ) {
+        self.settle();
+        self.closing = Some((command, ClosingKind::Pass));
+        let previous = std::mem::replace(&mut self.closing_back, back);
+        self.put_pass_barriers(previous);
+    }
+
+    /// Records the end barrier the last blit or render pass left
+    /// ([`close_later`](Self::close_later), [`close_pass_later`](Self::close_pass_later)) alone,
+    /// where one is left, counted in its own barrier bucket.
     fn settle(&mut self) {
-        let Some(command) = self.closing.take() else {
+        let Some((command, kind)) = self.closing.take() else {
             return;
         };
-        // SAFETY: the blit recorded into `command` outside any render pass, and nothing was
-        // recorded since: each subresource of `closing_back` is in the layout its copy left it in.
-        unsafe { crate::blit::close(self.device.core(), command, &self.closing_back) };
-        self.tally.count(Metric::BlitBarriers);
+        match kind {
+            ClosingKind::Blit => {
+                // SAFETY: the blit recorded into `command` outside any render pass, and nothing
+                // was recorded since: each subresource of `closing_back` is in the layout its copy
+                // left it in.
+                unsafe { crate::blit::close(self.device.core(), command, &self.closing_back) };
+                self.tally.count(Metric::BlitBarriers);
+            }
+            ClosingKind::Pass => {
+                let later = [record::memory_barrier(Reach::Commands)];
+                let dependency = vk::DependencyInfo::default()
+                    .memory_barriers(&later)
+                    .image_memory_barriers(&self.closing_back);
+                // SAFETY: the render pass ended in `command` outside any rendering, and nothing
+                // was recorded since: each subresource of `closing_back` is in the layout the pass
+                // rendered it in.
+                unsafe { (self.device.core().device).cmd_pipeline_barrier2(command, &dependency) };
+                self.tally.count(Metric::PassHomeBarriers);
+            }
+        }
     }
 
     /// Makes the current segment the next command's, a new one where the last signals, and

@@ -952,7 +952,11 @@ impl Pass {
     /// [`Refusal::SamplePositions`]; [`Gap::RenderPass`]; what a marked plane's stand-in refuses
     /// (`TextureObject::stand_in`);
     /// [`Error::Vulkan`] where an attachment's view or a stand-in cannot be made.
-    pub(crate) fn check(core: &Arc<Core>, d: &RenderPassDescriptor) -> Result<Pass, Error> {
+    pub(crate) fn check(
+        core: &Arc<Core>,
+        d: &RenderPassDescriptor,
+        mut colors: Vec<Option<Target>>,
+    ) -> Result<Pass, Error> {
         let gap = |kind| Error::Unsupported(Gap::RenderPass { kind });
         // Metal's 0 and 1 both render the attachment's slice alone.
         let layers = d.render_target_array_length.max(1);
@@ -968,7 +972,7 @@ impl Pass {
                 return Err(Error::Refused(Refusal::OtherDevice));
             }
         }
-        let mut colors = Vec::new();
+        colors.clear();
         let mut any_resolve = false;
         for (index, c) in d.color_attachments.iter().enumerate() {
             let Some(texture) = &c.texture else {
