@@ -153,10 +153,11 @@ fn draws_push_only_words_between_the_first_and_last_change() {
     assert_eq!(pushed.draw_range(&push), Some(4..16));
     assert_eq!(pushed.draw_range(&push), None);
 
-    assert_eq!(pushed.draw_range(&push[..16]), Some(0..16));
-    assert_eq!(pushed.draw_range(&push), Some(0..20));
+    assert_eq!(pushed.draw_range(&push[..16]), None);
+    assert_eq!(pushed.draw_range(&push), None);
     assert!(pushed.needed(&[1; 8]));
-    assert_eq!(pushed.draw_range(&push), Some(0..20));
+    assert_eq!(pushed.draw_range(&push), Some(0..8));
+    assert_eq!(pushed.draw_range(&[0; 24]), Some(0..24));
 }
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]

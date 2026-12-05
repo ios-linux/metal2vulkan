@@ -317,7 +317,6 @@ pub(crate) struct Building {
 #[derive(Default)]
 pub(crate) struct Pushed {
     bytes: Vec<u8>,
-    last_len: usize,
 }
 
 impl Pushed {
@@ -331,10 +330,10 @@ impl Pushed {
         true
     }
 
-    /// The smallest word-aligned interval to push for a draw of the same length as the last
-    /// push. A change of length records the full prefix.
+    /// The changed words of a previously initialized prefix, or the full prefix when growing
+    /// past the initialized bytes. Shorter pushes preserve the initialized tail.
     pub(crate) fn draw_range(&mut self, push: &[u8]) -> Option<Range<usize>> {
-        if self.last_len != push.len() {
+        if self.bytes.len() < push.len() {
             self.write_prefix(push);
             return Some(0..push.len());
         }
@@ -354,7 +353,6 @@ impl Pushed {
             self.bytes.resize(push.len(), 0);
         }
         self.bytes[..push.len()].copy_from_slice(push);
-        self.last_len = push.len();
     }
 }
 
