@@ -101,5 +101,5 @@ jobs:
           RESULT: ${{ needs.compatibility-check.result }}
           UPSTREAM_SHA: ${{ needs.sync.outputs.upstream_sha }}
         run: |
-          body="Automated compatibility check for upstream \`${UPSTREAM_SHA}\`: **${RESULT}**."
-          gh pr comment "$PR_NUMBER" --body "$body"
+          body="Automated compatibility check for upstream \`${UPSTREAM_SHA}\`: **${RESULT}** (run ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})."
+          gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body "$body"
