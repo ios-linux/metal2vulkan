@@ -2,7 +2,7 @@
 //! held while a queue's earlier submissions run, the upload that goes ahead of later commits, and
 //! the submissions it passes to `vkQueueSubmit2`.
 //!
-//! Each queue groups on its own. While the queue has room ([`room`]), each of its command buffers
+//! Each queue groups on its own. While the queue has room ([`room_within`]), each of its command buffers
 //! goes at once, alone. Without room, the ones committed meanwhile are held in one group of at
 //! most [`GROUP`], each scheduled as it joins; one the group does not take waits in the queue's
 //! list, not staged, with the queue's later commits behind it, each scheduled there as it would
@@ -91,7 +91,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 pub(crate) const GROUP: usize = 16;
 
 /// The most expected GPU run, in nanoseconds, of the command buffers one group holds, summed, and
-/// of a queue's submissions behind its oldest not seen complete ([`room`]): 16 ms, the owner's
+/// of a queue's submissions behind its oldest not seen complete ([`room_within`]): 16 ms, the owner's
 /// line for an intolerable wait. Each command buffer's
 /// expected run is its queue's (`QueueInner::expected_run`), from the GPU times of the queue's
 /// command buffers as they retire. Command buffers each within the driver's job timeout may pass
@@ -144,7 +144,7 @@ pub(crate) fn apart(members: u64, run: Option<u64>) -> bool {
 }
 
 /// The submissions of a queue not yet seen complete at which its command buffers are held in a
-/// group ([`room`]). Three, not two: with two, the GPU idles between a group's end and the next
+/// group ([`room_within`]). Three, not two: with two, the GPU idles between a group's end and the next
 /// submission's start whenever the completion that sends the held group comes late. Behind three,
 /// the frame of five command buffers on the UHD 630 completed in 420-429 us against 895-1137 us,
 /// and the second of four long command buffers was seen complete 74.7 ms after its commit against
@@ -210,7 +210,7 @@ pub(crate) struct Work {
     spans: Condvar,
     /// The progress value whose completion can leave room for what a queue holds, a group or a
     /// command buffer held for room: the first of that queue's submissions not seen complete
-    /// ([`room`]), the lowest over the queues that hold. The completion thread wakes the thread
+    /// ([`room_within`]), the lowest over the queues that hold. The completion thread wakes the thread
     /// for a completion that reaches it ([`Work::completed`]); 0 while the thread passes, so any
     /// completion then wakes it again, and `u64::MAX` while no queue holds.
     wake_at: AtomicU64,
@@ -236,7 +236,7 @@ pub(crate) struct Work {
 }
 
 pub(crate) struct WorkState {
-    /// Expected GPU-run batching budget in nanoseconds ([`DeviceOptions::group_run_nanos`], or
+    /// Expected GPU-run batching budget in nanoseconds ([`crate::DeviceOptions::group_run_nanos`], or
     /// [`GROUP_RUN`] when 0).
     group_run: u64,
     /// The queues with command buffers enqueued, committed, held or in flight.
@@ -299,7 +299,7 @@ struct Fifo {
     /// The group staged and not yet submitted.
     group: Option<Batch>,
     /// The progress values of the queue's submissions not yet seen complete, in order, each with
-    /// its expected run ([`room`]).
+    /// its expected run ([`room_within`]).
     in_flight: VecDeque<(u64, u64)>,
     /// A host wait is to come for the command buffer at this place: a group from it or before
     /// goes at once.
@@ -591,7 +591,7 @@ struct Batch {
     unseen: usize,
     /// It goes member by member ([`GROUP_RUN`], tested again as it goes).
     apart: bool,
-    /// It was held as a pass ended, its queue without room ([`room`]); once closed, that it goes
+    /// It was held as a pass ended, its queue without room ([`room_within`]); once closed, that it goes
     /// because a completion left room (`Metrics::held_starts`).
     held: bool,
     /// Events it signals that the completion thread is not yet watching.
