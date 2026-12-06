@@ -339,6 +339,7 @@ impl Pair {
 /// device refuses a pool, none is asked for again: a command buffer that then finds no pair free
 /// runs untimed (`Metrics::untimed_command_buffers`).
 pub(crate) struct StampPools {
+    disabled: bool,
     state: Mutex<PoolsState>,
 }
 
@@ -354,16 +355,21 @@ struct PoolsState {
 }
 
 impl StampPools {
-    pub(crate) fn new() -> StampPools {
+    pub(crate) fn new(disabled: bool) -> StampPools {
         StampPools {
+            disabled,
             state: Mutex::new(PoolsState::default()),
         }
     }
 
     /// A free pair, both its queries reset: one given back, else the next of the newest pool, else
-    /// the first of a new pool; `None` where every pair is taken and the device refuses a pool, or
-    /// refused one before. A new pool is counted ([`Gauge::TimestampPools`]).
+    /// the first of a new pool; `None` where timestamps are disabled, or every pair is taken and
+    /// the device refuses a pool, or refused one before. A new pool is counted
+    /// ([`Gauge::TimestampPools`]).
     pub(crate) fn take(&self, device: &ash::Device, counters: &Counters) -> Option<Pair> {
+        if self.disabled {
+            return None;
+        }
         let mut state = lock(&self.state);
         if let Some(pair) = state.free.pop() {
             return Some(pair);

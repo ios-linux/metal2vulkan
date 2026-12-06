@@ -146,3 +146,45 @@ fn a_pair_no_submission_wrote_reads_as_no_times_at_once() {
         core.stamps.give_back(pair);
     });
 }
+
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+#[test]
+fn disable_timestamps_skips_query_pools_and_completes_command_buffers() {
+    use crate::tests::command::on_device::finished;
+    use crate::tests::devices_of_the_cfgs_kind;
+    use crate::{CommandBufferStatus, Device, DeviceOptions, MemoryClass};
+    let instance = crate::tests::validation::instance(&[]);
+    let devices = devices_of_the_cfgs_kind(&instance);
+    assert!(!devices.is_empty(), "no device of this cfg's kind");
+    for (name, physical) in &devices {
+        let device = Device::new(
+            physical,
+            DeviceOptions {
+                disable_timestamps: true,
+                ..DeviceOptions::default()
+            },
+        )
+        .expect("a device with timestamps disabled");
+        let queue = device.new_command_queue(4).expect("a queue");
+        let block = device
+            .take_block(MemoryClass::Private, 256)
+            .expect("a Private block");
+        let buf = device
+            .new_buffer(block.id, 0, 256, None)
+            .expect("a buffer");
+        let cb = queue.command_buffer().expect("a command buffer");
+        let mut blit = cb.blit_command_encoder().expect("a blit encoder");
+        blit.fill_buffer(&buf, 0..256, 0x5A).expect("fill");
+        blit.end_encoding();
+        cb.commit().expect("commit");
+        finished(name, &cb);
+        assert_eq!(cb.status(), CommandBufferStatus::Completed, "{name}");
+        assert_eq!(cb.gpu_start_time(), 0, "{name}: untimed gpu_start_time");
+        assert_eq!(cb.gpu_end_time(), 0, "{name}: untimed gpu_end_time");
+        let metrics = device.counters().metrics();
+        let gauges = device.counters().gauges();
+        assert_eq!(gauges.timestamp_pools, 0, "{name}: no timestamp pools allocated");
+        assert_eq!(metrics.stamp_query_calls, 0, "{name}: no vkGetQueryPoolResults calls");
+        assert_eq!(metrics.stamp_pairs_attempted, 0, "{name}: no stamp pairs attempted");
+    }
+}
