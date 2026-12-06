@@ -349,10 +349,13 @@ impl BlitBatch {
         placed: Placed,
         aspect: vk::ImageAspectFlags,
         layout: vk::ImageLayout,
-        away: vk::ImageMemoryBarrier2<'static>,
-        back: vk::ImageMemoryBarrier2<'static>,
+        barriers: (
+            vk::ImageMemoryBarrier2<'static>,
+            vk::ImageMemoryBarrier2<'static>,
+        ),
         write: bool,
     ) {
+        let (away, back) = barriers;
         let tid = texture.tracked_id();
         if is_aliased_tex(texture) {
             if !self.aliased_tex_ids.contains(&tid) {
@@ -650,8 +653,8 @@ impl BlitCommandEncoder {
             if self.batch.ops.is_empty() {
                 self.batch.opens = opens;
             }
-            self.batch.record_tex(source, copy.from, copy.aspect, read, away_src, back_src, false);
-            self.batch.record_tex(destination, copy.to, copy.aspect, write, away_dst, back_dst, true);
+            self.batch.record_tex(source, copy.from, copy.aspect, read, (away_src, back_src), false);
+            self.batch.record_tex(destination, copy.to, copy.aspect, write, (away_dst, back_dst), true);
             self.batch.ops.push(PendingBlit::CopyImage {
                 src: source.image(),
                 src_layout: source.copy_layout(read),
@@ -1134,8 +1137,7 @@ impl BlitCommandEncoder {
                 copy.placed,
                 copy.unit.aspect,
                 layout,
-                away_one,
-                back_one,
+                (away_one, back_one),
                 into_image,
             );
             self.batch.ops.push(if into_image {
