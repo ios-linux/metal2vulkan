@@ -1,0 +1,105 @@
+name: Upstream Sync
+
+on:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+    inputs:
+      maintained_branch:
+        description: "Target maintained branch to synchronize (default: x86sim)"
+        type: string
+        default: x86sim
+      run_compatibility_check:
+        description: "Run Rust runtime and API signature checks even when already up to date"
+        type: boolean
+        default: false
+
+concurrency:
+  group: upstream-sync-metal2vulkan-${{ inputs.maintained_branch || 'x86sim' }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    outputs:
+      status: ${{ steps.sync.outputs.status }}
+      has_changes: ${{ steps.sync.outputs.has_changes }}
+      conflict: ${{ steps.sync.outputs.conflict }}
+      sync_branch: ${{ steps.sync.outputs.sync_branch }}
+      pr_number: ${{ steps.sync.outputs.pr_number }}
+      upstream_sha: ${{ steps.sync.outputs.upstream_sha }}
+    steps:
+      - name: Checkout maintained branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.maintained_branch || 'x86sim' }}
+          fetch-depth: 0
+          token: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
+
+      - name: Synchronize from upstream x86sim/metal2vulkan
+        id: sync
+        env:
+          UPSTREAM_REPO: x86sim/metal2vulkan
+          UPSTREAM_BRANCH: x86sim
+          MAINTAINED_BRANCH: ${{ inputs.maintained_branch || 'x86sim' }}
+          SYNC_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          SYNC_TRACKING_URL: https://github.com/ios-linux/ios-linux-qualification/issues/9
+        run: python3 .github/scripts/upstream-sync.py
+
+  compatibility-check:
+    needs: sync
+    if: ${{ !failure() && needs.sync.outputs.conflict != 'true' && (needs.sync.outputs.has_changes == 'true' || inputs.run_compatibility_check == true) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTFLAGS: -Dwarnings
+    steps:
+      - name: Checkout synced ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.sync.outputs.has_changes == 'true' && needs.sync.outputs.sync_branch || (inputs.maintained_branch || 'x86sim') }}
+          persist-credentials: false
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+
+      - name: Run runtime unit tests and API signature checks
+        run: |
+          cargo test -p metal2vulkan-runtime --lib
+          cargo test -p metal2vulkan --test api_signatures
+
+  report:
+    needs: [sync, compatibility-check]
+    if: ${{ !cancelled() && needs.sync.result == 'success' && needs.sync.outputs.has_changes == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Require an open sync PR
+        if: ${{ needs.sync.outputs.pr_number == '' }}
+        run: |
+          echo "::error::The sync branch was pushed, but PR creation was blocked. See the sync summary."
+          exit 1
+
+      - name: Report compatibility result on sync PR
+        if: ${{ needs.sync.outputs.pr_number != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ needs.sync.outputs.pr_number }}
+          RESULT: ${{ needs.compatibility-check.result }}
+          UPSTREAM_SHA: ${{ needs.sync.outputs.upstream_sha }}
+        run: |
+          body="Automated compatibility check for upstream \`${UPSTREAM_SHA}\`: **${RESULT}**."
+          gh pr comment "$PR_NUMBER" --body "$body"
