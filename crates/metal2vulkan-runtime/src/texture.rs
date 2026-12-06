@@ -2143,7 +2143,8 @@ impl Device {
             sampled,
             sampled_is_attachment,
             pool_key: pool_key.filter(|_| {
-                matches!(backing, Backing::Placed(_)) && bytes <= MAX_ENTRY_BYTES
+                matches!(backing, Backing::Placed(_) | Backing::Own(_, _, 0))
+                    && bytes <= MAX_ENTRY_BYTES
             }),
             storage,
             home,
@@ -4180,7 +4181,7 @@ impl Made {
                 .push_next(&mut own);
             // SAFETY: the type, and each a spill takes, is one the image's requirements allow, and
             // the allocation its own.
-            let (memory, spilled) = unsafe {
+            let (memory, spilled) = match unsafe {
                 memory::allocate_spilling(
                     core,
                     MemoryClass::Private,
@@ -4188,7 +4189,24 @@ impl Made {
                     &allocate,
                     Some(Site::Texture),
                 )
-            }?;
+            } {
+                Ok(allocated) => allocated,
+                Err(error)
+                    if error.is_out_of_device_memory() && core.texture_pool.drain(core, false) > 0 =>
+                {
+                    // SAFETY: as above; retrying once after releasing idle pooled textures.
+                    unsafe {
+                        memory::allocate_spilling(
+                            core,
+                            MemoryClass::Private,
+                            bits,
+                            &allocate,
+                            Some(Site::Texture),
+                        )
+                    }?
+                }
+                Err(error) => return Err(error.into()),
+            };
             let spilled = match spilled {
                 true => requirements.size,
                 false => 0,

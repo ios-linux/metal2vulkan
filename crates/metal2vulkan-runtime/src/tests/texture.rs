@@ -1170,7 +1170,8 @@ mod on_device {
                 }
                 assert!(
                     dev.core().texture_pool.len() >= 1,
-                    "{name}: retired Private 2D texture did not enter pool"
+                    "{name}: retired Private 2D texture did not enter pool (gauges={:?})",
+                    counters.gauges()
                 );
             };
             wait_pooled(&device);
