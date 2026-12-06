@@ -109,6 +109,7 @@ jobs:
             tests::layouts::on_device::every_barrier_rt_records_is_counted
             tests::blit::on_device::every_device_synchronizes_a_managed_buffer
             tests::texture::on_device::every_device_reuses_and_zeroes_pooled_private_2d_textures
+            tests::pass::on_device::prefer_general_layout_elides_opening_pass_and_blit_barriers
           )
           extra_cargo_args=()
           if grep -q '^experimental-gpu-tests[[:space:]]*=' crates/metal2vulkan-runtime/Cargo.toml; then

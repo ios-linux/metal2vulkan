@@ -25,8 +25,8 @@ pub(crate) const MAX_ENTRY_BYTES: u64 = 16 << 20;
 /// Maximum number of idle textures kept in the pool at once.
 const MAX_ENTRIES: usize = 256;
 
-/// Idle age before a pooled texture is evicted back to its texture block (2 seconds).
-const IDLE_AGE_NANOS: u64 = 2_000_000_000;
+/// Idle age before a pooled texture is evicted back to its texture block (8 seconds).
+const IDLE_AGE_NANOS: u64 = 8_000_000_000;
 
 /// Exact lookup key for a pooled 2D texture and its default sampled/storage views.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

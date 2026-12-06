@@ -1306,7 +1306,7 @@ mod on_device {
             },
             |name, _, device| {
                 let first = IndexClass::Texture.range().start;
-                (device.grant_indices(IndexClass::Texture, first, 2)).expect("a grant");
+                (device.grant_indices(IndexClass::Texture, first, 5)).expect("a grant");
                 let read_render = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
                 let a = texture(
                     &device,
@@ -1501,6 +1501,90 @@ mod on_device {
                     ),
                     (1, 0),
                     "{name}: overlapping back-to-back render passes count as 0/1 disjoint"
+                );
+
+                // 5. Derived `VkImageView` cache on `Image`: repeated `new_texture_view` calls
+                //    with the same parameters reuse the cached `VkImageView` (0 new creates).
+                let before_views = counters.metrics().image_view_creates.count;
+                let v1 = a
+                    .new_texture_view(
+                        PixelFormat::RGBA8Unorm,
+                        TextureType::Type2D,
+                        0..1,
+                        0..1,
+                        Some(first + 2),
+                    )
+                    .unwrap_or_else(|error| panic!("{name}: derived view 1: {error}"));
+                let after_v1 = counters.metrics().image_view_creates.count;
+                assert_eq!(
+                    after_v1 - before_views,
+                    1,
+                    "{name}: first derived view creates one VkImageView"
+                );
+                let v2 = a
+                    .new_texture_view(
+                        PixelFormat::RGBA8Unorm,
+                        TextureType::Type2D,
+                        0..1,
+                        0..1,
+                        Some(first + 3),
+                    )
+                    .unwrap_or_else(|error| panic!("{name}: derived view 2: {error}"));
+                let after_v2 = counters.metrics().image_view_creates.count;
+                assert_eq!(
+                    after_v2 - after_v1,
+                    0,
+                    "{name}: second identical derived view reuses cached VkImageView"
+                );
+                drop(v1);
+                drop(v2);
+
+                // 6. Mixed upload CB under `prefer_general_layout`: a newly created texture `c`
+                //    cleared in `GENERAL` alongside a `replace_region` write merges its post-clear
+                //    visibility barrier into the upload's trailing `Reach::Host` barrier (0
+                //    `texture_clear_barriers`), while still reading back exact zeros.
+                settled(&device);
+                let before = counters.metrics();
+                let c = texture(
+                    &device,
+                    TextureType::Type2D,
+                    PixelFormat::RGBA8Unorm,
+                    [8, 8],
+                    1,
+                    read_render,
+                    Some(first + 4),
+                );
+                b.replace_region(
+                    crate::Region {
+                        origin: [0; 3],
+                        size: [8, 8, 1],
+                    },
+                    0,
+                    0,
+                    crate::HostBytes::from(&uploaded[..]),
+                    32,
+                    256,
+                )
+                .unwrap_or_else(|error| panic!("{name}: mixed upload replace_region: {error}"));
+                let cb = queue.command_buffer().expect("a command buffer");
+                cb.record_for_test(&[], |_, _| {})
+                    .expect("a command buffer's commands");
+                run(name, &cb);
+                let after = counters.metrics();
+                assert_eq!(
+                    after.texture_clear_barriers - before.texture_clear_barriers,
+                    0,
+                    "{name}: mixed upload with GENERAL clear elides redundant TextureClearBarriers"
+                );
+                assert_eq!(
+                    read(&c, 0, 0, 4),
+                    vec![0u8; 256],
+                    "{name}: GENERAL-cleared texture c reads back exact zeros"
+                );
+                assert_eq!(
+                    read(&b, 0, 0, 4),
+                    uploaded,
+                    "{name}: mixed upload replace_region into b committed cleanly"
                 );
             },
         );
