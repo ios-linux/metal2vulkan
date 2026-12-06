@@ -1190,6 +1190,7 @@ mod on_device {
                 after.image_view_creates.count, before.image_view_creates.count,
                 "{name}: pooled reuse must skip vkCreateImageView"
             );
+            let before_cb2 = counters.metrics();
             let cb2 = queue.command_buffer().expect("cb2");
             let mut blit = cb2.blit_command_encoder().expect("blit2");
             blit.copy_from_texture_to_buffer(&t2, at, [8, 8, 1], &dst, layout)
@@ -1198,6 +1199,14 @@ mod on_device {
             cb2.commit().expect("commit cb2");
             finished(name, &cb2);
             drop(cb2);
+            let after_cb2 = counters.metrics();
+            // P5-3: home-only upload emits only UNDEFINED->TRANSFER_DST + TRANSFER_DST->home
+            // barriers (2 total) and elides the redundant trailing Reach::Host barrier.
+            assert_eq!(
+                after_cb2.upload_barriers - before_cb2.upload_barriers,
+                2,
+                "{name}: home-only upload must elide trailing Reach::Host barrier"
+            );
             // SAFETY: GPU work retired; `dst` is a live 256-byte Shared buffer.
             let read_t2 = unsafe { std::slice::from_raw_parts(dst_ptr, 256) };
             assert!(

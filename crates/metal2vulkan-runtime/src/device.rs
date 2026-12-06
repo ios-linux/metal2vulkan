@@ -505,6 +505,10 @@ pub struct DeviceOptions {
     /// breach entry that holds no ceiling counts as kept under 0, the default, so on a device
     /// given 0 every memory breach refuses.
     pub stage_memory_ceiling: u64,
+    /// No Metal counterpart: expected GPU-run batching budget, in nanoseconds, for grouping
+    /// consecutive command buffers into one submission and bounding queued in-flight work.
+    /// `0` (the default) uses the runtime's default 16 ms budget.
+    pub group_run_nanos: u64,
     /// No Metal counterpart: maximum total bytes of retired `StorageMode::Private` 2D textures
     /// (and their default image views) kept in the device's reuse pool. Entries are capped at
     /// 16 MiB and 128 textures, age out after 2 seconds idle, and drain synchronously on device
@@ -895,7 +899,7 @@ impl Device {
             })
             .fold(0, |bits, (index, _)| bits | 1 << index);
 
-        let work = Work::new();
+        let work = Work::new(options.group_run_nanos);
         let alignment = memory::buffer_alignment(&device);
         let pool = Pool::new(
             options.block_mappings,

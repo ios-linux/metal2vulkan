@@ -117,18 +117,30 @@ pub(crate) const UNSEEN_JOINS: usize = 4;
 
 /// Whether a command buffer whose queue's expected run is `run` (none before one of its command
 /// buffers retired with its GPU times) joins a held group whose members' expected runs sum to
-/// `held`, `unseen` of them joined since the queue's last retirement: only while the sum with its
-/// own stays within [`GROUP_RUN`] and fewer than [`UNSEEN_JOINS`] joined unseen. Else the group
-/// goes first and the command buffer leads the next.
+/// `held`, `unseen` of them joined since the queue's last retirement, within `limit`: only while
+/// the sum with its own stays within `limit` and fewer than [`UNSEEN_JOINS`] joined unseen. Else
+/// the group goes first and the command buffer leads the next.
+pub(crate) fn joins_within(held: u64, unseen: usize, run: Option<u64>, limit: u64) -> bool {
+    run.is_some_and(|run| held.saturating_add(run) <= limit) && unseen < UNSEEN_JOINS
+}
+
+/// [`joins_within`] with the default [`GROUP_RUN`] budget.
+#[cfg(test)]
 pub(crate) fn joins(held: u64, unseen: usize, run: Option<u64>) -> bool {
-    run.is_some_and(|run| held.saturating_add(run) <= GROUP_RUN) && unseen < UNSEEN_JOINS
+    joins_within(held, unseen, run, GROUP_RUN)
 }
 
 /// Whether a group of `members` command buffers goes member by member as it is sent, its queue's
 /// expected run being `run` then: where the members' expected runs, summed at that run, pass
-/// [`GROUP_RUN`], or the run is not known. One member is one submission either way.
+/// `limit`, or the run is not known. One member is one submission either way.
+pub(crate) fn apart_within(members: u64, run: Option<u64>, limit: u64) -> bool {
+    members > 1 && run.is_none_or(|run| run.saturating_mul(members) > limit)
+}
+
+/// [`apart_within`] with the default [`GROUP_RUN`] budget.
+#[cfg(test)]
 pub(crate) fn apart(members: u64, run: Option<u64>) -> bool {
-    members > 1 && run.is_none_or(|run| run.saturating_mul(members) > GROUP_RUN)
+    apart_within(members, run, GROUP_RUN)
 }
 
 /// The submissions of a queue not yet seen complete at which its command buffers are held in a
@@ -146,15 +158,13 @@ pub(crate) fn apart(members: u64, run: Option<u64>) -> bool {
 pub(crate) const IN_FLIGHT: usize = 3;
 
 /// Whether a queue whose submissions not seen complete have the expected runs `in_flight`, oldest
-/// first (`u64::MAX` for one not known), has room for a group whose expected run is `run`: with
-/// fewer than two of them always, so one waits on the GPU behind the one running and long command
-/// buffers run back to back; with fewer than [`IN_FLIGHT`] while the runs behind the oldest, the
-/// group's with them, stay within [`GROUP_RUN`]. So a queue keeps on the device's one `VkQueue`
-/// no more than about that bound behind what runs, and another queue's command buffer committed
-/// later waits behind no more of it.
-pub(crate) fn room(in_flight: &VecDeque<(u64, u64)>, run: u64) -> bool {
+/// first (`u64::MAX` for one not known), has room for a group whose expected run is `run` within
+/// `limit`: with fewer than two of them always, so one waits on the GPU behind the one running and
+/// long command buffers run back to back; with fewer than [`IN_FLIGHT`] while the runs behind the
+/// oldest, the group's with them, stay within `limit`.
+pub(crate) fn room_within(in_flight: &VecDeque<(u64, u64)>, run: u64, limit: u64) -> bool {
     let behind = (in_flight.iter().skip(1)).fold(run, |sum, &(_, run)| sum.saturating_add(run));
-    in_flight.len() < 2 || (in_flight.len() < IN_FLIGHT && behind <= GROUP_RUN)
+    in_flight.len() < 2 || (in_flight.len() < IN_FLIGHT && behind <= limit)
 }
 
 /// The calls the uploads not yet submitted record at most: a call past them waits for them to
@@ -226,6 +236,9 @@ pub(crate) struct Work {
 }
 
 pub(crate) struct WorkState {
+    /// Expected GPU-run batching budget in nanoseconds ([`DeviceOptions::group_run_nanos`], or
+    /// [`GROUP_RUN`] when 0).
+    group_run: u64,
     /// The queues with command buffers enqueued, committed, held or in flight.
     fifos: Vec<Fifo>,
     /// The next command buffer's place in the commit order.
@@ -330,6 +343,9 @@ pub(crate) struct Upload {
     met: usize,
     /// The calls recorded, and one for the home layouts recorded as it is submitted.
     entries: usize,
+    /// Whether this upload recorded any buffer fill or staging/texture copy (`Work::record_upload`)
+    /// rather than only `Upload::home` layout transitions/zeroings.
+    writes: bool,
     /// The bytes of the staging buffers of its own it holds.
     staging: u64,
     /// The staging region's spans its copies use, and their bytes.
@@ -403,6 +419,7 @@ impl Upload {
                 held: Vec::new(),
                 met: 0,
                 entries: 0,
+                writes: false,
                 staging: 0,
                 spans: Vec::new(),
                 span_bytes: 0,
@@ -692,9 +709,14 @@ enum Step {
 }
 
 impl Work {
-    pub(crate) fn new() -> Work {
+    pub(crate) fn new(group_run_nanos: u64) -> Work {
+        let group_run = match group_run_nanos {
+            0 => GROUP_RUN,
+            nanos => nanos,
+        };
         Work {
             state: Mutex::new(WorkState {
+                group_run,
                 fifos: Vec::new(),
                 next_seq: 0,
                 next_place: 0,
@@ -1028,6 +1050,7 @@ impl Work {
         upload.home(core, &homes);
         record(device, upload);
         upload.entries += 1;
+        upload.writes = true;
         upload.staging += staging;
         for item in held {
             if !upload.held.iter().any(|kept| kept.is(&item)) {
@@ -1848,11 +1871,11 @@ impl WorkState {
         match &fifo.group {
             Some(group) => {
                 !group.leans.conflicts(&segment.overs)
-                    && (signals || !group.takes(run, fifo.queue.retired()))
-                    && !fifo.goes(self.stop)
+                    && (signals || !group.takes(run, fifo.queue.retired(), self.group_run))
+                    && !fifo.goes(self.stop, self.group_run)
             }
             None => {
-                let room = room(&fifo.in_flight, run.unwrap_or(u64::MAX));
+                let room = room_within(&fifo.in_flight, run.unwrap_or(u64::MAX), self.group_run);
                 signals && !(self.stop || fifo.send_through >= head.place || room)
             }
         }
@@ -2016,7 +2039,7 @@ impl WorkState {
         let leads = pending.next == 0;
         if let (true, Some(group)) = (leads, &fifo.group) {
             let after = group.leads.last().copied().unwrap_or(0);
-            if !group.takes(run, retired)
+            if !group.takes(run, retired, self.group_run)
                 || (!group.wrote.is_empty()
                     && (self.changes.captured).names_written(after, pending.seq, &group.wrote))
             {
@@ -2180,7 +2203,7 @@ impl WorkState {
         // A command buffer held for room behind it joins it or, not taken, sends it first: with
         // room the two would have been staged together.
         let held_behind = (fifo.entries.front()).is_some_and(|entry| entry.held.is_some());
-        match signals || (fifo.goes(stop) && !held_behind) {
+        match signals || (fifo.goes(stop, self.group_run) && !held_behind) {
             true => Step::Goes(index),
             false => Step::Staged,
         }
@@ -2195,14 +2218,19 @@ impl WorkState {
         core: &Core,
         released: &AtomicU64,
     ) -> Option<(u64, Vec<Upload>, Batch)> {
+        let group_run = self.group_run;
         let fifo = &mut self.fifos[index];
         let mut batch = fifo.group.take()?;
         // The bound again, with the expected run as it now stands: a completion since a join may
         // have raised it.
-        batch.apart = apart(batch.starts.len() as u64, fifo.queue.expected_run());
+        batch.apart = apart_within(
+            batch.starts.len() as u64,
+            fifo.queue.expected_run(),
+            group_run,
+        );
         // A group held that goes with room goes as a completion left it, whatever else would have
         // sent it now.
-        batch.held &= room(&fifo.in_flight, batch.run);
+        batch.held &= room_within(&fifo.in_flight, batch.run, group_run);
         if batch.held {
             core.counters.held_start();
         }
@@ -2292,7 +2320,7 @@ impl WorkState {
 
     /// The first FIFO whose group goes at the end of a pass ([`Fifo::goes`]).
     fn unheld(&self) -> Option<usize> {
-        (self.fifos.iter()).position(|fifo| fifo.goes(self.stop))
+        (self.fifos.iter()).position(|fifo| fifo.goes(self.stop, self.group_run))
     }
 
     /// The FIFO, other than the one at `index`, whose group goes now ([`Fifo::goes`]) and whose
@@ -2308,7 +2336,7 @@ impl WorkState {
     fn goes_before(&self, index: usize) -> Option<usize> {
         let before = self.fifos[index].first_committed();
         (0..self.fifos.len())
-            .filter(|&other| other != index && self.fifos[other].goes(self.stop))
+            .filter(|&other| other != index && self.fifos[other].goes(self.stop, self.group_run))
             .map(|other| (other, self.fifos[other].first_committed()))
             .filter(|&(_, first)| first < before)
             .min_by_key(|&(_, first)| first)
@@ -2319,10 +2347,10 @@ impl WorkState {
 impl Batch {
     /// Whether a command buffer of its queue that leads joins it, the queue's expected run being
     /// `run` and `retired` of its command buffers retired: while it holds fewer than [`GROUP`],
-    /// as [`joins`] answers.
-    fn takes(&self, run: Option<u64>, retired: u64) -> bool {
+    /// as [`joins_within`] answers.
+    fn takes(&self, run: Option<u64>, retired: u64, limit: u64) -> bool {
         let unseen = if self.seen == retired { self.unseen } else { 0 };
-        self.count < GROUP && joins(self.run, unseen, run)
+        self.count < GROUP && joins_within(self.run, unseen, run, limit)
     }
 
     /// Whether a texture over one of `reached`, Managed buffers, owes its copy back for a write of
@@ -2345,12 +2373,14 @@ impl Fifo {
     }
 
     /// Whether it holds a group that goes now: at teardown (`stop`), where a host wait is to come
-    /// for one of its command buffers or one behind it, or with room ([`room`]). A round of the
-    /// completion thread sends none: it holds what it saw complete when it began, so held work
+    /// for one of its command buffers or one behind it, or with room ([`room_within`]). A round of
+    /// the completion thread sends none: it holds what it saw complete when it began, so held work
     /// waits for the round to end.
-    fn goes(&self, stop: bool) -> bool {
+    fn goes(&self, stop: bool, limit: u64) -> bool {
         self.group.as_ref().is_some_and(|group| {
-            stop || self.send_through >= group.first || room(&self.in_flight, group.run)
+            stop
+                || self.send_through >= group.first
+                || room_within(&self.in_flight, group.run, limit)
         })
     }
 
@@ -2884,7 +2914,12 @@ fn submit(core: &Core, value: u64, mut uploads: Vec<Upload>, batch: Batch) {
     let mut uploads = kept;
     order_fills(core, &uploads);
     // What the uploads wrote is visible to every command after them, and to the host once the
-    // submission completes: one barrier, at the end of the last.
+    // submission completes: one barrier, at the end of the last. Uploads that only recorded
+    // `Upload::home` image transitions/zeroings (no `Work::record_upload` writes and no
+    // `over::record_side` copies) already emitted exact `ALL_COMMANDS` (and `HOST` for
+    // buffer-aliased / foreign images) barriers in `Upload::home`, so no redundant global
+    // `Reach::Host` barrier is needed.
+    let needs_trailing_barrier = sides || uploads.iter().any(|upload| upload.writes);
     if let Some((last, earlier)) = uploads.split_last_mut() {
         for upload in earlier {
             times::end_own(device, upload.command, upload.stamps);
@@ -2905,8 +2940,10 @@ fn submit(core: &Core, value: u64, mut uploads: Vec<Upload>, batch: Batch) {
             over::record_side(device, last.command, &overs, true, cause, counters);
         }
         (last.held).extend(backs.into_iter().map(|(_, _, image)| Held::Texture(image)));
-        record::barrier(device, last.command, Reach::Host);
-        core.counters.count(Metric::UploadBarriers);
+        if needs_trailing_barrier {
+            record::barrier(device, last.command, Reach::Host);
+            core.counters.count(Metric::UploadBarriers);
+        }
         times::end_own(device, last.command, last.stamps);
         // SAFETY: as above.
         let ended = unsafe { device.end_command_buffer(last.command) };
