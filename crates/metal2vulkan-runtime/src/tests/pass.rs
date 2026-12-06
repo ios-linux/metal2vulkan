@@ -1456,6 +1456,52 @@ mod on_device {
                     filled(&[204, 51, 153, 255], 64),
                     "{name}: blit 2 copied pass 2's clear of a"
                 );
+
+                // 4. Intra-CB disjoint vs overlapping render-pass probe counters:
+                //    disjoint (`clear a` -> `clear b`) counts 1 intra-CB & 1 disjoint;
+                //    overlapping (`clear a` -> `clear a`) counts 1 intra-CB & 0 disjoint.
+                let clear_b = clear_pass(&b, ClearColor::new(0.1, 0.9, 0.3, 1.0));
+                settled(&device);
+                let before = counters.metrics();
+                let cb = queue.command_buffer().expect("a command buffer");
+                cb.render_command_encoder(&first_clear)
+                    .unwrap_or_else(|error| panic!("{name}: disjoint pass 1: {error}"))
+                    .end_encoding();
+                cb.render_command_encoder(&clear_b)
+                    .unwrap_or_else(|error| panic!("{name}: disjoint pass 2: {error}"))
+                    .end_encoding();
+                run(name, &cb);
+                let after = counters.metrics();
+                assert_eq!(
+                    (
+                        after.intra_cb_render_passes - before.intra_cb_render_passes,
+                        after.disjoint_intra_cb_render_passes
+                            - before.disjoint_intra_cb_render_passes,
+                    ),
+                    (1, 1),
+                    "{name}: disjoint back-to-back render passes count as 1/1 disjoint"
+                );
+
+                settled(&device);
+                let before = counters.metrics();
+                let cb = queue.command_buffer().expect("a command buffer");
+                cb.render_command_encoder(&first_clear)
+                    .unwrap_or_else(|error| panic!("{name}: overlap pass 1: {error}"))
+                    .end_encoding();
+                cb.render_command_encoder(&second_clear)
+                    .unwrap_or_else(|error| panic!("{name}: overlap pass 2: {error}"))
+                    .end_encoding();
+                run(name, &cb);
+                let after = counters.metrics();
+                assert_eq!(
+                    (
+                        after.intra_cb_render_passes - before.intra_cb_render_passes,
+                        after.disjoint_intra_cb_render_passes
+                            - before.disjoint_intra_cb_render_passes,
+                    ),
+                    (1, 0),
+                    "{name}: overlapping back-to-back render passes count as 0/1 disjoint"
+                );
             },
         );
     }

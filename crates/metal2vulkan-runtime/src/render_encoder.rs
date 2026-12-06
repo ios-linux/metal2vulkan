@@ -969,6 +969,8 @@ pub struct RenderCommandEncoder {
     results: Results,
     /// A draw since the rendering began wrote memory: a memory barrier ends the rendering.
     wrote: bool,
+    /// A draw of the pass touched unbound memory (`reads_unbound`, `writes_unbound`, or ICB).
+    pass_unbound: bool,
     /// A draw since the encoder last ordered its draws rendered.
     drew: bool,
     /// A draw of the pass recorded: what the pass cleared may hold more than its clear colour.
@@ -1091,6 +1093,7 @@ impl CommandBuffer {
                     visibility,
                     results: Results::default(),
                     wrote: false,
+                    pass_unbound: false,
                     drew: false,
                     pass_drew: false,
                     owed: false,
@@ -1347,6 +1350,24 @@ fn begin(
         s.barrier(vk::ImageLayout::UNDEFINED, to)
     }));
     let device = &core.device;
+    if !opens {
+        let att_overlap = pass
+            .targets()
+            .map(|t| t.texture.hazard_id())
+            .chain(
+                pass.resolving
+                    .then(|| pass.resolves().map(|r| r.texture.hazard_id()))
+                    .into_iter()
+                    .flatten(),
+            )
+            .any(|id| building.pass_probe.prev_written_tex.contains(&id));
+        building.pass_probe.curr_intra_cb = true;
+        building.pass_probe.curr_overlapped = !building.pass_probe.prev_clean_render || att_overlap;
+        building.count(Metric::IntraCbRenderPasses);
+    } else {
+        building.pass_probe.curr_intra_cb = false;
+        building.pass_probe.curr_overlapped = false;
+    }
     // A pass that opens its command buffer and moves no attachment needs no first barrier: each
     // earlier command buffer on the queue ended with one that orders it before every later
     // command. Otherwise its first barrier joins any end barrier the last blit left.
@@ -4069,6 +4090,17 @@ impl RenderCommandEncoder {
             .chain(factors);
         let unbound = draws.reads_unbound || draws.writes_unbound || commands;
         building.may_use_unbound_memory |= unbound;
+        self.pass_unbound |= unbound;
+        if building.pass_probe.curr_intra_cb && !building.pass_probe.curr_overlapped {
+            let tex_overlap = draws.textures.iter().any(|&(table, slot, _)| {
+                tables[table]
+                    .texture(slot)
+                    .is_some_and(|t| building.pass_probe.prev_written_tex.contains(&t.hazard_id()))
+            });
+            if unbound || tex_overlap {
+                building.pass_probe.curr_overlapped = true;
+            }
+        }
         let copies = match overs {
             false => over::Copies::default(),
             true => {
@@ -4490,6 +4522,7 @@ impl RenderCommandEncoder {
         // and what `record` recorded orders itself after the rendering and before the next by
         // barriers of its own.
         unsafe { self.pass.begin(&core.device, self.command, true) };
+        self.pass_unbound |= self.wrote;
         self.wrote = false;
         recorded
     }
@@ -4504,6 +4537,26 @@ impl RenderCommandEncoder {
         let Some(mut building) = self.building.take() else {
             return;
         };
+        if building.pass_probe.curr_intra_cb && !building.pass_probe.curr_overlapped {
+            building.count(Metric::DisjointIntraCbRenderPasses);
+        }
+        let clean = !self.wrote && !self.pass_unbound && self.visibility.is_none();
+        building.pass_probe.prev_clean_render = clean;
+        building.pass_probe.prev_written_tex.clear();
+        if clean {
+            building
+                .pass_probe
+                .prev_written_tex
+                .extend(self.pass.targets().map(|t| t.texture.hazard_id()));
+            if self.pass.resolving {
+                building
+                    .pass_probe
+                    .prev_written_tex
+                    .extend(self.pass.resolves().map(|r| r.texture.hazard_id()));
+            }
+        }
+        building.pass_probe.curr_intra_cb = false;
+        building.pass_probe.curr_overlapped = false;
         let core = &*self.core;
         let looped = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
         let moved = &self.moved;

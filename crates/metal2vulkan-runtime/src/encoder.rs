@@ -494,6 +494,7 @@ impl CommandBuffer {
         // nothing uses the borrow after that.
         let core = unsafe { Uncounted::of(building.device.core()) };
         building.count(Metric::Passes);
+        building.pass_probe.reset_chain();
         if dispatch_type == DispatchType::Concurrent {
             // Its dispatches take no barrier among themselves, so whatever earlier encoders read
             // or wrote is ordered before its first dispatch.
