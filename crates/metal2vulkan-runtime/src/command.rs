@@ -1274,19 +1274,27 @@ impl Building {
 
     /// Ends the last segment's commands, if it has any, `moves` in its end barrier and `end`, the
     /// command buffer's end timestamp where it is the last segment, after that barrier.
+    ///
+    /// When no texture-over-buffer copy-backs are owed (`back.is_empty()`), any deferred closing
+    /// barrier left by a trailing blit or render pass (`self.closing`) coalesces directly into
+    /// `record::end()`'s single `ALL_COMMANDS` barrier via `joined()` instead of emitting a
+    /// back-to-back closing barrier followed immediately by a segment-end barrier.
     fn close(
         &mut self,
-        moves: &[vk::ImageMemoryBarrier2<'_>],
+        moves: &[vk::ImageMemoryBarrier2<'static>],
         end: Option<Pair>,
     ) -> Result<(), Error> {
         let core = Arc::clone(self.device.core());
         match self.last().command {
             Some(command) => {
-                // The end barrier the last blit left, before the copies back and the end barrier.
-                self.settle();
                 // The images commands wrote go back to their buffers first (`crate::over`).
                 let back = self.last().overs.end();
+                let mut use_lead_images = false;
+                let mut use_closing_back = false;
                 if !back.is_empty() {
+                    // The end barrier the last blit or render pass left must run before the
+                    // copies back so each image is in its home layout.
+                    self.settle();
                     // SAFETY: the command buffer records outside any render pass and keeps each
                     // texture, which holds its buffer, until it retires; each image is in its
                     // home layout between commands.
@@ -1301,6 +1309,29 @@ impl Building {
                         )
                     };
                     self.host_written |= back.iter().any(|copy| copy.shared);
+                } else if let Some((closing, kind)) = self.closing.take() {
+                    let mut joined_closing = false;
+                    if closing == command {
+                        if self.closing_back.is_empty() {
+                            joined_closing = true;
+                        } else if moves.is_empty() {
+                            joined_closing = true;
+                            use_closing_back = true;
+                        } else if joined(&self.closing_back, moves, &mut self.lead_images) {
+                            joined_closing = true;
+                            use_lead_images = true;
+                        }
+                    }
+                    if !joined_closing {
+                        self.closing = Some((closing, kind));
+                        self.settle();
+                    }
+                    // A blit of an image whose closing moves coalesced into `record::end()`
+                    // still closed with one global memory barrier.
+                    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                    if joined_closing && kind == ClosingKind::Blit && !self.closing_back.is_empty() {
+                        self.device.core().counters.closed(1);
+                    }
                 }
                 // Its end barrier pays what is owed and starts the hazard sets again.
                 self.owed = None;
@@ -1313,7 +1344,14 @@ impl Building {
                 // completes, and may read after an event the segment signals.
                 let host = self.host_written || !self.last().signals.is_empty();
                 self.host_written = false;
-                record::end(&core.device, command, host, moves, end, &core.counters)
+                let end_images = if use_lead_images {
+                    self.lead_images.as_slice()
+                } else if use_closing_back {
+                    self.closing_back.as_slice()
+                } else {
+                    moves
+                };
+                record::end(&core.device, command, host, end_images, end, &core.counters)
             }
             None => Ok(()),
         }

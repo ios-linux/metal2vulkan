@@ -3247,7 +3247,7 @@ pub(crate) mod on_device {
                     after.synchronizations - metrics.synchronizations,
                     counters.host_reaches() - reaches,
                 ),
-                (1, if copied { 4 } else { 3 }, 0, 1, 1),
+                (1, if copied { 2 } else { 1 }, 0, 1, 1),
                 "{name}: submissions, barriers, bytes copied, synchronizations, host reaches \
                  (device copy: {copied})"
             );
@@ -3550,8 +3550,8 @@ pub(crate) mod on_device {
                     closed.0 - closings.0,
                     closed.1 - closings.1,
                 ),
-                (5, 1, 6, 4, 4),
-                "{name}: four quadrant uploads coalesce 8 -> 5 blit barriers"
+                (4, 1, 5, 4, 4),
+                "{name}: four quadrant uploads coalesce 8 -> 4 blit barriers (trailing joins segment end)"
             );
             let mut want = vec![0u8; 16 * 16 * 4];
             for (i, origin) in origins.into_iter().enumerate() {
@@ -3597,13 +3597,14 @@ pub(crate) mod on_device {
                     closed.0 - closings.0,
                     closed.1 - closings.1,
                 ),
-                (3, 1, 4, 2, 2),
-                "{name}: upload + copy_from_texture coalesce 4 -> 3 blit barriers"
+                (2, 1, 3, 2, 2),
+                "{name}: upload + copy_from_texture coalesce 4 -> 2 blit barriers (trailing joins segment end)"
             );
             assert_eq!(dst_level.read(), full, "{name}: chained texture copy");
 
             // 3. Chained buffer-only blits (`fill_buffer` -> `copy` -> `copy`):
-            //    3 blits -> 4 blit barriers (down from 6) and 5 total barriers.
+            //    opening fill skips bare leading barrier; trailing copy coalesces into segment end
+            //    => 2 inter-blit barriers + 1 segment end = 3 total barriers (down from 6+1).
             settled(&device);
             let before = counters.metrics();
             let closings = counters.closings();
@@ -3630,8 +3631,8 @@ pub(crate) mod on_device {
                     closed.0 - closings.0,
                     closed.1 - closings.1,
                 ),
-                (4, 1, 5, 0, 0),
-                "{name}: three buffer blits coalesce 6 -> 4 blit barriers"
+                (2, 1, 3, 0, 0),
+                "{name}: three buffer blits coalesce 6 -> 2 blit barriers"
             );
             assert_eq!(read(&b2), vec![0x3c; 256], "{name}: chained buffer blits");
         });
@@ -3725,8 +3726,8 @@ pub(crate) mod on_device {
                     closed.0 - closings.0,
                     closed.1 - closings.1,
                 ),
-                (1, 1, 1, 1, 4, 1, 1),
-                "{name}: blit into target + load pass coalesce 5 -> 4 barriers"
+                (1, 1, 0, 1, 3, 1, 1),
+                "{name}: blit into target + load pass coalesce 5 -> 3 barriers"
             );
             assert_eq!(
                 target_level.read(),
@@ -3763,8 +3764,8 @@ pub(crate) mod on_device {
                     after.segment_end_barriers - before.segment_end_barriers,
                     after.barriers - before.barriers,
                 ),
-                (1, 1, 1, 1, 4),
-                "{name}: blit into atlas + clear pass coalesce 5 -> 4 barriers"
+                (1, 1, 0, 1, 3),
+                "{name}: blit into atlas + clear pass coalesce 5 -> 3 barriers"
             );
             assert_eq!(atlas_level.read(), atlas_bytes, "{name}: atlas uploaded");
             let green: Vec<u8> = [0u8, 255, 0, 255].repeat(64);
@@ -3799,8 +3800,8 @@ pub(crate) mod on_device {
                     after.segment_end_barriers - before.segment_end_barriers,
                     after.barriers - before.barriers,
                 ),
-                (2, 1, 1, 2, 6),
-                "{name}: signal between blit and pass settles blit closing in segment 1"
+                (1, 1, 0, 2, 4),
+                "{name}: signal between blit and pass coalesces each segment's trailing barrier into its segment end"
             );
             assert_eq!(atlas_level.read(), split_bytes, "{name}: split atlas");
             let blue: Vec<u8> = [0u8, 0, 255, 255].repeat(64);

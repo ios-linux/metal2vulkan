@@ -1583,10 +1583,11 @@ mod on_device {
             let after = (device.counters().metrics(), barriers(handle));
             let recorded = after.1 - before.1;
             // At least: a move home, two for the replace, an upload's end, one for the blit (its
-            // closing barrier joined the pass's start), two for the pass, the segment's end, two
-            // for the read and its upload's end.
+            // closing barrier joined the pass's start), one for the pass start (its home barrier
+            // coalesced into the segment's end), the segment's end, two for the read and its
+            // upload's end.
             assert!(
-                recorded >= 11,
+                recorded >= 10,
                 "{name}: {recorded} barrier commands recorded"
             );
             assert_eq!(
@@ -1607,7 +1608,7 @@ mod on_device {
             assert!(uploads >= 6, "{name}: {uploads} upload barriers");
             assert_eq!(
                 grown,
-                [1, 1, 1, 0, 1, uploads, 0],
+                [1, 0, 1, 0, 1, uploads, 0],
                 "{name}: pass start, pass home, blit, dispatch hazard, segment end, upload, other"
             );
             println!(

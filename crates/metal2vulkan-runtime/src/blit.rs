@@ -472,6 +472,7 @@ impl BlitCommandEncoder {
         };
         // The copy's segment marks what it does and takes the copies back owed to it, in a new
         // one past a signal.
+        let mut opens = building.opens_command_buffer();
         building.open_segment()?;
         building.keep(source);
         building.keep(destination);
@@ -480,10 +481,12 @@ impl BlitCommandEncoder {
         let mut backs = Vec::new();
         building.managed_reach(source, &mut backs);
         building.managed_reach(destination, &mut backs);
+        let had_backs = !backs.is_empty();
         building.managed_backs(backs)?;
         building.wrote_managed(destination);
         // A write of a heap buffer leaves the textures over its bytes stale (`crate::alias`).
         if building.aliased() {
+            opens = false;
             building.places(
                 [
                     (source.object().placement(), Access::Read),
@@ -496,6 +499,9 @@ impl BlitCommandEncoder {
             (Reached::Buffer(source.span()), Access::Read),
             (Reached::Buffer(destination.span()), Access::Write),
         ];
+        if had_backs || building.copies_over() {
+            opens = false;
+        }
         building.overs_before(overs, false)?;
         let command = building.leading_command()?;
         building.overs_after(overs, false);
@@ -507,7 +513,7 @@ impl BlitCommandEncoder {
             held.wrote(destination.shared_range(held.atom));
         }
         let device = &core.device;
-        building.lead(command, &[], true, Metric::BlitBarriers);
+        building.lead(command, &[], !opens, Metric::BlitBarriers);
         // SAFETY: the command buffer records outside any render pass and keeps both buffers until
         // it retires; the region lies in each buffer's device range and its source and
         // destination share no byte (`buffer_to_buffer`).
@@ -737,17 +743,23 @@ impl BlitCommandEncoder {
         let (offset, length) = fill_range(base, buffer.length(), range)?;
         // The fill's segment marks what it does and takes the copies back owed to it, in a new
         // one past a signal.
+        let mut opens = building.opens_command_buffer();
         building.open_segment()?;
         building.keep(buffer);
         let mut backs = Vec::new();
         building.managed_reach(buffer, &mut backs);
+        let had_backs = !backs.is_empty();
         building.managed_backs(backs)?;
         building.wrote_managed(buffer);
         // A write of a heap buffer leaves the textures over its bytes stale (`crate::alias`).
         if building.aliased() {
+            opens = false;
             building.places([(buffer.object().placement(), Access::Write)].into_iter())?;
         }
         let overs = [(Reached::Buffer(buffer.span()), Access::Write)];
+        if had_backs || building.copies_over() {
+            opens = false;
+        }
         building.overs_before(overs, false)?;
         let command = building.leading_command()?;
         building.overs_after(overs, false);
@@ -759,7 +771,7 @@ impl BlitCommandEncoder {
             held.wrote(buffer.shared_range(held.atom));
         }
         let device = &core.device;
-        building.lead(command, &[], true, Metric::BlitBarriers);
+        building.lead(command, &[], !opens, Metric::BlitBarriers);
         // SAFETY: the command buffer records outside any render pass and keeps the buffer until it
         // retires; the range lies in the buffer's device range, in whole words
         // (`fill_range`).
@@ -809,9 +821,10 @@ impl BlitCommandEncoder {
             reset_regions(&template, buffer.layout(), buffer.records(), range);
         building.keep_block(buffer.records());
         building.keep_block(template.block());
+        let opens = building.opens_command_buffer();
         let command = building.leading_command()?;
         let device = &core.device;
-        building.lead(command, &[], true, Metric::BlitBarriers);
+        building.lead(command, &[], !opens, Metric::BlitBarriers);
         // SAFETY: the command buffer records outside any render pass and keeps both blocks until
         // it retires; each region lies in the template and in the records (`reset_regions`).
         unsafe {
@@ -1114,11 +1127,15 @@ impl BlitCommandEncoder {
             };
             // The copy's segment marks what it reaches and takes the copies back owed to it, in a
             // new one past a signal.
+            let mut opens = building.opens_command_buffer();
             building.open_segment()?;
             building.keep(buffer);
             // The textures over the device copy go back to it first (`crate::over`).
             let mut backs = Vec::new();
             building.managed_reach(buffer, &mut backs);
+            if !backs.is_empty() {
+                opens = false;
+            }
             building.managed_backs(backs)?;
             let command = building.leading_command()?;
             // Marked after `leading_command`, as a copy into a Shared buffer is. The copy writes
@@ -1133,7 +1150,7 @@ impl BlitCommandEncoder {
                 ));
             }
             let device = &core.device;
-            building.lead(command, &[], true, Metric::BlitBarriers);
+            building.lead(command, &[], !opens, Metric::BlitBarriers);
             // SAFETY: the command buffer records outside any render pass and keeps the buffer, its
             // block and its device copy until it retires; the copy's place and the buffer's range
             // of its block are each `length` bytes, and do not overlap.

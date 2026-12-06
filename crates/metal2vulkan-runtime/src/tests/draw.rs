@@ -2888,11 +2888,11 @@ pub(crate) mod on_device {
             let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
             let counters = device.counters();
             // Both new single-2D attachments are fully cleared by the first pass (`LoadAction::Clear`),
-            // so `WorkState::close` elides the eager `Upload::home` clears and upload barriers: both
-            // passes record the same 3 barriers (pass start, pass home, segment end).
+            // so `WorkState::close` elides the eager `Upload::home` clears and upload barriers, and
+            // trailing pass home coalesces into `record::end`: 2 barriers (pass start, segment end).
             for (load, first, color_of, barriers) in [
-                (crate::LoadAction::Clear, 3, BLUE, 3),
-                (crate::LoadAction::Load, 6, WHITE, 3),
+                (crate::LoadAction::Clear, 3, BLUE, 2),
+                (crate::LoadAction::Load, 6, WHITE, 2),
             ] {
                 settled(&device);
                 let before = counters.metrics();
