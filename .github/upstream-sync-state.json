@@ -1,0 +1,12 @@
+{
+  "upstream_repo": "x86sim/metal2vulkan",
+  "upstream_branch": "x86sim",
+  "upstream_sha": "4329b35edb8709dd07af75bcbf14190fc492878b",
+  "maintained_branch": "drill/sync-clean-20261206",
+  "maintained_base_sha": "881c20164ac323c0220dea6d630b6b94d64e3a72",
+  "commits_merged": 6,
+  "latest_upstream_release": "",
+  "recent_upstream_releases": [],
+  "synced_at_utc": "2026-12-06T13:08:58.014953+00:00",
+  "status": "pending_review"
+}
