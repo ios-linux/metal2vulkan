@@ -3811,61 +3811,104 @@ pub(crate) mod on_device {
 
     #[test]
     fn every_device_batches_disjoint_blits_and_flushes_hazards() {
-        each(|name, device| {
+        each_device("blit_batch_and_hazards", |name, _, device| {
+            let first = IndexClass::Texture.range().start;
+            (device.grant_indices(IndexClass::Texture, first, 5)).expect("a grant");
             let queue = device.new_command_queue(8).expect("a queue");
             let counters = device.counters();
+            let at = TexturePlace::default();
 
-            // 1. Disjoint texture-to-buffer writebacks (modeling multi-proxy CB end writeback):
-            // 4 textures -> 4 buffers batch into 1 blit barrier + 1 segment end barrier.
-            let mut desc = TextureDescriptor::new_2d(PixelFormat::RGBA8Unorm, 8, 8, false);
+            // 1a. Disjoint sub-rect texture-to-buffer readbacks from one 16x16 texture into 4
+            // disjoint buffer spans batch into 1 leading blit barrier + 1 segment end barrier.
+            let mut atlas_desc =
+                TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, 16, 16);
+            atlas_desc.storage_mode = StorageMode::Private;
+            atlas_desc.usage = TextureUsage::SHADER_READ;
+            let atlas = device
+                .new_texture(&atlas_desc, Some(first))
+                .expect("atlas texture");
+
+            let mut desc =
+                TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, 8, 8);
             desc.storage_mode = StorageMode::Private;
             desc.usage = TextureUsage::SHADER_READ;
             let mut textures = Vec::new();
-            let mut dst_bufs = Vec::new();
             let mut expected = Vec::new();
+            let block = device
+                .take_block(MemoryClass::Shared, 4096)
+                .expect("a Shared block");
             let upload_buf = device
-                .new_buffer(4 * 256, StorageMode::Shared)
+                .new_buffer(block.id, 0, 4 * 256, Some(0))
                 .expect("upload buffer");
+            let mut dst_bufs = Vec::new();
             let mut all_src = Vec::with_capacity(4 * 256);
             for i in 0..4usize {
-                let bytes = pattern(256, 17 + i * 31);
+                let bytes = pattern(256, (17 + i * 31) as u8);
                 all_src.extend_from_slice(&bytes);
                 expected.push(bytes);
-                textures.push(device.new_texture(&desc, None).expect("private texture"));
+                textures.push(
+                    device
+                        .new_texture(&desc, Some(first + 1 + i as u32))
+                        .expect("private texture"),
+                );
                 dst_bufs.push(
                     device
-                        .new_buffer(256, StorageMode::Shared)
+                        .new_buffer(block.id, (1024 + i * 256) as u64, 256, Some(0))
                         .expect("dst buffer"),
                 );
             }
             write(&upload_buf, &all_src);
+            let origins = [[0, 0, 0], [8, 0, 0], [0, 8, 0], [8, 8, 0]];
             let setup_cb = queue.command_buffer().expect("setup cb");
             let mut setup_enc = setup_cb.blit_command_encoder().expect("setup enc");
-            for (i, tex) in textures.iter().enumerate() {
+            for (i, (tex, origin)) in textures.iter().zip(origins).enumerate() {
                 let layout = BufferLayout {
                     offset: (i * 256) as u64,
                     bytes_per_row: 32,
                     bytes_per_image: 0,
                 };
                 setup_enc
-                    .copy_from_buffer(&upload_buf, layout, [8, 8, 1], tex, place(0, 0, [0; 3]))
+                    .copy_from_buffer(&upload_buf, layout, [8, 8, 1], tex, at)
                     .expect("seed upload");
+                setup_enc
+                    .copy_from_buffer(
+                        &upload_buf,
+                        layout,
+                        [8, 8, 1],
+                        &atlas,
+                        TexturePlace {
+                            slice: 0,
+                            level: 0,
+                            origin,
+                        },
+                    )
+                    .expect("seed atlas quad");
             }
             setup_enc.end_encoding();
             run(name, &setup_cb);
 
             settled(&device);
             let before = counters.metrics();
-            let cb = queue.command_buffer().expect("writeback cb");
-            let mut enc = cb.blit_command_encoder().expect("writeback enc");
-            for (tex, dst) in textures.iter().zip(&dst_bufs) {
+            let cb = queue.command_buffer().expect("atlas readback cb");
+            let mut enc = cb.blit_command_encoder().expect("atlas readback enc");
+            for (origin, dst) in origins.into_iter().zip(&dst_bufs) {
                 let layout = BufferLayout {
                     offset: 0,
                     bytes_per_row: 32,
                     bytes_per_image: 0,
                 };
-                enc.copy_from_texture_to_buffer(tex, place(0, 0, [0; 3]), [8, 8, 1], dst, layout)
-                    .expect("writeback");
+                enc.copy_from_texture_to_buffer(
+                    &atlas,
+                    TexturePlace {
+                        slice: 0,
+                        level: 0,
+                        origin,
+                    },
+                    [8, 8, 1],
+                    dst,
+                    layout,
+                )
+                .expect("atlas quad readback");
             }
             enc.end_encoding();
             run(name, &cb);
@@ -3877,15 +3920,54 @@ pub(crate) mod on_device {
                     after.barriers - before.barriers,
                 ),
                 (1, 1, 2),
-                "{name}: 4 disjoint texture-to-buffer writebacks batch into 1 blit + 1 segment end barrier"
+                "{name}: 4 disjoint quadrant readbacks batch into 1 blit + 1 segment end barrier"
+            );
+            for (i, (dst, want)) in dst_bufs.iter().zip(&expected).enumerate() {
+                assert_eq!(read(dst), *want, "{name}: atlas quad {i} bytes");
+            }
+
+            // 1b. 4 distinct textures -> 4 distinct buffer spans defer all 4 closing transitions
+            // into a single closing batch at segment end (zero inter-blit closing stalls).
+            settled(&device);
+            let before = counters.metrics();
+            let closings = counters.closings();
+            let cb = queue.command_buffer().expect("writeback cb");
+            let mut enc = cb.blit_command_encoder().expect("writeback enc");
+            for (tex, dst) in textures.iter().zip(&dst_bufs) {
+                let layout = BufferLayout {
+                    offset: 0,
+                    bytes_per_row: 32,
+                    bytes_per_image: 0,
+                };
+                enc.copy_from_texture_to_buffer(tex, at, [8, 8, 1], dst, layout)
+                    .expect("writeback");
+            }
+            enc.end_encoding();
+            run(name, &cb);
+            let after = counters.metrics();
+            let closed = counters.closings();
+            assert_eq!(
+                (
+                    after.blit_barriers - before.blit_barriers,
+                    after.segment_end_barriers - before.segment_end_barriers,
+                    after.barriers - before.barriers,
+                    closed.0 - closings.0,
+                    closed.1 - closings.1,
+                ),
+                (4, 1, 5, 1, 4),
+                "{name}: 4 distinct texture writebacks coalesce all 4 closings into 1 segment end barrier"
             );
             for (i, (dst, want)) in dst_bufs.iter().zip(&expected).enumerate() {
                 assert_eq!(read(dst), *want, "{name}: writeback {i} bytes");
             }
 
             // 2. Disjoint opening buffer blits (fill + copy on disjoint spans) emit 0 blit barriers.
-            let b0 = device.new_buffer(128, StorageMode::Shared).expect("b0");
-            let b1 = device.new_buffer(128, StorageMode::Shared).expect("b1");
+            let b0 = device
+                .new_buffer(block.id, 2048, 128, Some(0))
+                .expect("b0");
+            let b1 = device
+                .new_buffer(block.id, 2176, 128, Some(0))
+                .expect("b1");
             write(&b0, &pattern(128, 5));
             write(&b1, &[0u8; 128]);
             settled(&device);
@@ -3912,14 +3994,14 @@ pub(crate) mod on_device {
             assert_eq!(&got_b1[64..], &pattern(128, 5)[64..], "{name}: copied half");
 
             // 3. Overlapping texel box WAW on the same subresource flushes and preserves second write.
-            let first = vec![0x11u8; 256];
-            let second = vec![0xEEu8; 256];
+            let first_bytes = vec![0x11u8; 256];
+            let second_bytes = vec![0xEEu8; 256];
             let waw_src = device
-                .new_buffer(512, StorageMode::Shared)
+                .new_buffer(block.id, 2560, 512, Some(0))
                 .expect("waw src");
             let mut packed_waw = Vec::with_capacity(512);
-            packed_waw.extend_from_slice(&first);
-            packed_waw.extend_from_slice(&second);
+            packed_waw.extend_from_slice(&first_bytes);
+            packed_waw.extend_from_slice(&second_bytes);
             write(&waw_src, &packed_waw);
             settled(&device);
             let before = counters.metrics();
@@ -3935,18 +4017,12 @@ pub(crate) mod on_device {
                 bytes_per_row: 32,
                 bytes_per_image: 0,
             };
-            enc.copy_from_buffer(&waw_src, l0, [8, 8, 1], &textures[0], place(0, 0, [0; 3]))
+            enc.copy_from_buffer(&waw_src, l0, [8, 8, 1], &textures[0], at)
                 .expect("first write");
-            enc.copy_from_buffer(&waw_src, l1, [8, 8, 1], &textures[0], place(0, 0, [0; 3]))
+            enc.copy_from_buffer(&waw_src, l1, [8, 8, 1], &textures[0], at)
                 .expect("overlapping second write");
-            enc.copy_from_texture_to_buffer(
-                &textures[0],
-                place(0, 0, [0; 3]),
-                [8, 8, 1],
-                &dst_bufs[0],
-                l0,
-            )
-            .expect("readback after waw");
+            enc.copy_from_texture_to_buffer(&textures[0], at, [8, 8, 1], &dst_bufs[0], l0)
+                .expect("readback after waw");
             enc.end_encoding();
             run(name, &cb);
             let after = counters.metrics();
@@ -3955,7 +4031,7 @@ pub(crate) mod on_device {
                 3,
                 "{name}: overlapping WAW + RAW readback must flush each hazard"
             );
-            assert_eq!(read(&dst_bufs[0]), second, "{name}: second WAW write won");
+            assert_eq!(read(&dst_bufs[0]), second_bytes, "{name}: second WAW write won");
         });
     }
 }
