@@ -427,10 +427,12 @@ mod on_device {
                 (1, 3, 0, 1),
                 "{name}: submissions, barriers, bytes copied, passes"
             );
+            // `colors` (2 mips) and `stencil` (no sampled view) allocate attachment views;
+            // 1-mip 1-layer 2D `words` reuses its compatible sampled view directly.
             assert_eq!(
                 counters.gauges().attachment_views - views,
-                3,
-                "{name}: a view of each attachment"
+                2,
+                "{name}: a view of each attachment without a reusable sampled view"
             );
             assert_eq!(read(&colors, 0, 0, 4), level0, "{name}: level 0 kept");
             assert_eq!(
@@ -488,7 +490,7 @@ mod on_device {
             );
             assert_eq!(
                 counters.gauges().attachment_views - views,
-                3,
+                2,
                 "{name}: views kept"
             );
             assert_eq!(
