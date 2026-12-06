@@ -343,3 +343,79 @@ fn only_a_first_whole_blit_skips_the_import() {
         free(mapping);
     });
 }
+
+/// A full-extent Clear pass on an imported HostMemory color target still elides its leading
+/// buffer-to-image upload when a stencil attachment is bound (common in Skia/Compose clip passes).
+#[cfg(m2v_cpu_icd)]
+#[test]
+fn stencil_attached_full_clear_skips_the_import() {
+    let format = PixelFormat::RGBA8Unorm;
+    each_device("stencil clear import", |name, _, device| {
+        let (_, alignment) = device.core().imports.host.as_ref().expect("host import");
+        let row = u64::from(SIDE) * 4;
+        let linear = device
+            .minimum_linear_texture_alignment(format)
+            .expect("alignment");
+        let pitch = row.next_multiple_of(linear) + linear;
+        let len = (pitch * u64::from(SIDE)).next_multiple_of(*alignment);
+        let (pointer, mapping) = host_memory(len, *alignment);
+        let (release, released) = releasing();
+        // SAFETY: the allocation stays live until the import releases it below.
+        let (block, _) =
+            unsafe { device.import_host_memory(pointer, len, release) }.expect("import");
+        let backing = device.new_buffer(block.id, 0, len, None).expect("backing");
+        let index = IndexClass::Texture.range().start;
+        device
+            .grant_indices(IndexClass::Texture, index, 1)
+            .expect("texture index");
+        let mut d = TextureDescriptor::new(TextureType::Type2D, format, SIDE, SIDE);
+        d.usage = TextureUsage::RENDER_TARGET;
+        let color = backing
+            .new_texture(&d, Some(index), 0, pitch)
+            .expect("color target");
+        let stencil = target(&device, PixelFormat::Stencil8, TextureUsage::RENDER_TARGET);
+        let queue = device.new_command_queue(4).expect("queue");
+        let mut clear_pass = pass(&color, Some(&stencil));
+        clear_pass.color_attachments[0].load_action = LoadAction::Clear;
+        clear_pass.color_attachments[0].store_action = StoreAction::Store;
+        clear_pass.color_attachments[0].clear_color = crate::ClearColor {
+            red: 0.0,
+            green: 1.0,
+            blue: 0.0,
+            alpha: 1.0,
+        };
+        clear_pass.stencil_attachment.load_action = LoadAction::Clear;
+        clear_pass.stencil_attachment.store_action = StoreAction::DontCare;
+        let before = device.counters().metrics();
+        let cb = queue.command_buffer().expect("command buffer");
+        let encoder = cb.render_command_encoder(&clear_pass).expect("render encoder");
+        encoder.end_encoding();
+        run(name, &cb);
+        let after = device.counters().metrics();
+        assert_eq!(
+            after.over_copy_in_elided - before.over_copy_in_elided,
+            1,
+            "{name}: stencil-attached full clear should elide leading import upload"
+        );
+        assert_eq!(
+            after.over_copies_imported_in - before.over_copies_imported_in,
+            0,
+            "{name}: stencil-attached full clear should not upload stale host pixels"
+        );
+        let mut expected: Vec<_> = (0..len).map(|at| (at * 7) as u8).collect();
+        for y in 0..u64::from(SIDE) {
+            let start = (y * pitch) as usize;
+            for pixel in expected[start..start + SIDE as usize * 4].chunks_exact_mut(4) {
+                pixel.copy_from_slice(&[0, 255, 0, 255]);
+            }
+        }
+        // SAFETY: all len bytes were initialized and the GPU has completed its write.
+        let bytes = unsafe { std::slice::from_raw_parts(pointer.as_ptr(), len as usize) };
+        assert_eq!(bytes, expected, "{name}: cleared RGBA pixels with row padding preserved");
+        drop((clear_pass, stencil, color, backing, block, queue));
+        wait_until(&device, "host import release", || {
+            released.load(Ordering::SeqCst)
+        });
+        free(mapping);
+    });
+}

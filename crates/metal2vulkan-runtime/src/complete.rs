@@ -599,6 +599,9 @@ impl Round {
 /// times where they were read, its round, and the GPU spans retired before it.
 pub(crate) struct Completion<'a> {
     pub(crate) gpu_times: Option<(u64, u64)>,
+    /// Host wall-clock run estimate used to feed `QueueInner::ran` when device timestamps are
+    /// disabled (`DeviceOptions::disable_timestamps`), keeping `gpu_start_time`/`gpu_end_time` at 0.
+    pub(crate) estimated_run: Option<u64>,
     pub(crate) round: &'a Round,
     pub(crate) spans: &'a Spans,
     /// Whether its GPU run feeds its queue's expected run as it retires (`QueueInner::ran`): not
@@ -648,6 +651,9 @@ pub(crate) fn run(core: Arc<Core>) {
     // group's submission whose gap was counted (`Metrics::held_start_gap_nanos`).
     let mut last_end: Option<u64> = None;
     let mut gapped = 0;
+    // Latest host time a round retired an untimed command buffer (`disable_timestamps`), used
+    // with each retiree's `kernel_end` to estimate per-CB run time for `QueueInner::ran`.
+    let mut last_untimed_seen: u64 = 0;
     // The GPU runs of the members of a group sent member by member that retired before its last,
     // in their order, with their queues: each feeds its queue's expected run as the last retires
     // (`Completion::expects`). No other submission's retirees come between, its values being
@@ -812,6 +818,23 @@ pub(crate) fn run(core: Arc<Core>) {
                 calibrated = times::host_time();
             }
             let round = Round::at(seen, read, stamped, calibrated);
+            let untimed_mode = core.stamps.disabled();
+            let mut untimed_batch_counts: Vec<(u64, u64)> = Vec::new();
+            if untimed_mode {
+                for retiree in &retire {
+                    if matches!(retiree.item, Item::Command { error: None, .. }) {
+                        if let Some(entry) = untimed_batch_counts
+                            .iter_mut()
+                            .find(|(value, _)| *value == retiree.value)
+                        {
+                            entry.1 += 1;
+                        } else {
+                            untimed_batch_counts.push((retiree.value, 1));
+                        }
+                    }
+                }
+            }
+            let mut saw_untimed_command = false;
             for (retiree, stamps) in retire.into_iter().zip(stamps) {
                 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
                 if let Some((start, end)) = stamps {
@@ -835,18 +858,37 @@ pub(crate) fn run(core: Arc<Core>) {
                 let times = stamps
                     .zip(calibration.as_mut())
                     .map(|(stamps, calibration)| calibration.place(&core.ticks, stamps, seen));
+                let estimated_run = if times.is_none() && untimed_mode {
+                    if let Item::Command { cb, error: None, .. } = &retiree.item {
+                        saw_untimed_command = true;
+                        let start_host = last_untimed_seen.max(cb.kernel_end());
+                        let batch_cmds = untimed_batch_counts
+                            .iter()
+                            .find(|(value, _)| *value == retiree.value)
+                            .map_or(1, |&(_, count)| count);
+                        Some(seen.saturating_sub(start_host) / batch_cmds.max(1))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let run_for_queue = times
+                    .map(|(start, end)| end.saturating_sub(start))
+                    .or(estimated_run);
                 let early = retiree.value < retiree.last;
                 if !early {
                     for (queue, run) in deferred.drain(..) {
                         queue.ran(run);
                     }
-                } else if let (Item::Command { cb, .. }, Some((start, end))) =
-                    (&retiree.item, times)
+                } else if let (Item::Command { cb, .. }, Some(run)) =
+                    (&retiree.item, run_for_queue)
                 {
-                    deferred.push((cb.queue.clone(), end.saturating_sub(start)));
+                    deferred.push((cb.queue.clone(), run));
                 }
                 let completion = Completion {
                     gpu_times: times,
+                    estimated_run,
                     round: &round,
                     spans: &spans,
                     expects: !early,
@@ -873,6 +915,9 @@ pub(crate) fn run(core: Arc<Core>) {
                 if let Some(span) = own.or(times) {
                     spans.push(span);
                 }
+            }
+            if untimed_mode && saw_untimed_command {
+                last_untimed_seen = seen;
             }
             // The GPU's writes before the signals the listeners see are the host's first: the
             // Shared memory the command buffers in flight may write is settled

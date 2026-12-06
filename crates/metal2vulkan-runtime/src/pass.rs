@@ -805,11 +805,11 @@ impl Pass {
     /// colour clear or discard load with a store on an imported (non-exported) copied-over texture's base level and
     /// layer, returns that texture's `TextureInner::id()`. A segment whose first use of that
     /// texture is this pass may safely cancel its leading buffer-to-image upload once `pass.begin`
-    /// has been recorded (`crate::over::Overs::cancel_first_discard_lean`).
+    /// has been recorded (`crate::over::Overs::cancel_first_discard_lean`). Depth and stencil
+    /// attachments are permitted because `over_texel` rejects depth/stencil formats, so they
+    /// cannot alias the copied-over color target's backing buffer.
     pub(crate) fn discarded_imported_target(&self) -> Option<u32> {
-        if self.depth.is_some()
-            || self.stencil.is_some()
-            || self.resolving
+        if self.resolving
             || self.layers != 1
             || self.samples != vk::SampleCountFlags::TYPE_1
         {
