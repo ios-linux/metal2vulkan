@@ -1131,7 +1131,7 @@ fn begin(
     let mut pre_moved = Vec::new();
     if core.attachment_reads && core.feedback_loop {
         let looped = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
-        let eligible: Vec<u64> = pass
+        let eligible: Vec<u32> = pass
             .colors
             .iter()
             .flatten()

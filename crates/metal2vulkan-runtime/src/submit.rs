@@ -2069,7 +2069,7 @@ impl WorkState {
                 }
             }
         }
-        for texture in &pending.gpu.kept.textures {
+        for texture in pending.gpu.kept.textures.iter() {
             if let Some(image) = texture.image_of() {
                 group.seen_images.insert(Arc::as_ptr(image) as usize);
             }
