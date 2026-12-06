@@ -182,7 +182,9 @@ fn a_clear_color_is_a_float_or_a_saturated_integer() {
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::tests::blit::on_device::settled;
-    use crate::tests::command::on_device::{each_device, finished, within, Arena};
+    use crate::tests::command::on_device::{
+        each_device, each_device_with, finished, within, Arena,
+    };
     use crate::tests::compute::on_device::step;
     use crate::texture::TextureObject;
     use crate::{
@@ -1286,5 +1288,175 @@ mod on_device {
                 "{name}: blit 2 copied pass 2's clear of a"
             );
         });
+    }
+
+    /// With `DeviceOptions::prefer_general_layout`, optimal textures keep `VK_IMAGE_LAYOUT_GENERAL`
+    /// as their home and transfer layout, eliminating the leading layout barrier on CB-opening
+    /// render passes and blits as well as pass-end home barriers while preserving exact ordering
+    /// and pixel contents under Vulkan validation.
+    #[test]
+    fn prefer_general_layout_elides_opening_pass_and_blit_barriers() {
+        use crate::{BufferLayout, DeviceOptions, MemoryClass, TexturePlace};
+
+        each_device_with(
+            "prefer_general_layout",
+            || DeviceOptions {
+                prefer_general_layout: true,
+                ..DeviceOptions::default()
+            },
+            |name, _, device| {
+                let first = IndexClass::Texture.range().start;
+                (device.grant_indices(IndexClass::Texture, first, 2)).expect("a grant");
+                let read_render = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
+                let a = texture(
+                    &device,
+                    TextureType::Type2D,
+                    PixelFormat::RGBA8Unorm,
+                    [8, 8],
+                    1,
+                    read_render,
+                    Some(first),
+                );
+                let b = texture(
+                    &device,
+                    TextureType::Type2D,
+                    PixelFormat::RGBA8Unorm,
+                    [8, 8],
+                    1,
+                    read_render,
+                    Some(first + 1),
+                );
+                let block = (device.take_block(MemoryClass::Shared, 1024)).expect("a Shared block");
+                let src = (device.new_buffer(block.id, 0, 256, None)).expect("src");
+                let out = (device.new_buffer(block.id, 256, 256, None)).expect("out");
+                let queue = device.new_command_queue(4).expect("a queue");
+                // Home both textures before measuring steady-state CBs.
+                let warmup = queue.command_buffer().expect("a command buffer");
+                warmup
+                    .record_for_test(&[], |_, _| {})
+                    .expect("a command buffer's commands");
+                run(name, &warmup);
+
+                let clear_pass = |target: &Texture, clear: ClearColor| {
+                    let mut d = RenderPassDescriptor::default();
+                    d.color_attachments[0].texture = Some(target.clone());
+                    d.color_attachments[0].load_action = LoadAction::Clear;
+                    d.color_attachments[0].store_action = StoreAction::Store;
+                    d.color_attachments[0].clear_color = clear;
+                    d
+                };
+                let packed = BufferLayout {
+                    offset: 0,
+                    bytes_per_row: 8 * 4,
+                    bytes_per_image: 0,
+                };
+                let at = TexturePlace::default();
+                let size = [8, 8, 1];
+                let counters = device.counters();
+
+                // 1. Standalone CB-opening render pass on a homed `GENERAL` target:
+                //    0 pass_start_barriers, 0 pass_home_barriers, 1 segment_end_barrier.
+                let first_clear = clear_pass(&a, ClearColor::new(0.2, 0.4, 0.8, 1.0));
+                settled(&device);
+                let before = counters.metrics();
+                let cb = queue.command_buffer().expect("a command buffer");
+                cb.render_command_encoder(&first_clear)
+                    .unwrap_or_else(|error| panic!("{name}: opening pass: {error}"))
+                    .end_encoding();
+                run(name, &cb);
+                let after = counters.metrics();
+                assert_eq!(
+                    (
+                        after.pass_start_barriers - before.pass_start_barriers,
+                        after.pass_home_barriers - before.pass_home_barriers,
+                        after.segment_end_barriers - before.segment_end_barriers,
+                        after.barriers - before.barriers,
+                    ),
+                    (0, 0, 1, 1),
+                    "{name}: opening render pass on homed GENERAL target needs only segment_end"
+                );
+                assert_eq!(
+                    read(&a, 0, 0, 4),
+                    filled(&[51, 102, 204, 255], 64),
+                    "{name}: opening pass clear pixels"
+                );
+
+                // 2. Standalone CB-opening blit upload into a homed `GENERAL` target:
+                //    0 blit_barriers, 1 segment_end_barrier.
+                let uploaded = filled(&[17, 119, 221, 255], 64);
+                let src_ptr = src.contents().expect("a Shared buffer");
+                // SAFETY: `src` is 256 bytes of Shared memory and no GPU work reads it yet.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(uploaded.as_ptr(), src_ptr.as_ptr(), 256);
+                }
+                settled(&device);
+                let before = counters.metrics();
+                let cb = queue.command_buffer().expect("a command buffer");
+                let mut blit = cb.blit_command_encoder().expect("blit");
+                blit.copy_from_buffer(&src, packed, size, &a, at)
+                    .unwrap_or_else(|error| panic!("{name}: opening blit: {error}"));
+                blit.end_encoding();
+                run(name, &cb);
+                let after = counters.metrics();
+                assert_eq!(
+                    (
+                        after.blit_barriers - before.blit_barriers,
+                        after.segment_end_barriers - before.segment_end_barriers,
+                        after.barriers - before.barriers,
+                    ),
+                    (0, 1, 1),
+                    "{name}: opening blit on homed GENERAL target needs only segment_end"
+                );
+                assert_eq!(read(&a, 0, 0, 4), uploaded, "{name}: opening blit pixels");
+
+                // 3. Alternating Pass 1 -> Blit 1 -> Pass 2 -> Blit 2:
+                //    opening Pass 1 skips its start barrier (1 pass_start + 0 pass_home + 2 blit +
+                //    1 segment_end = 4 total barriers instead of 5), with exact ordering.
+                let second_clear = clear_pass(&a, ClearColor::new(0.8, 0.2, 0.6, 1.0));
+                settled(&device);
+                let before = counters.metrics();
+                let cb = queue.command_buffer().expect("a command buffer");
+                cb.render_command_encoder(&first_clear)
+                    .unwrap_or_else(|error| panic!("{name}: pass 1: {error}"))
+                    .end_encoding();
+                let mut blit = cb.blit_command_encoder().expect("blit 1");
+                blit.copy_from_texture_to_buffer(&a, at, size, &out, packed)
+                    .unwrap_or_else(|error| panic!("{name}: blit 1: {error}"));
+                blit.end_encoding();
+                cb.render_command_encoder(&second_clear)
+                    .unwrap_or_else(|error| panic!("{name}: pass 2: {error}"))
+                    .end_encoding();
+                let mut blit = cb.blit_command_encoder().expect("blit 2");
+                blit.copy_from_texture(&a, at, size, &b, at)
+                    .unwrap_or_else(|error| panic!("{name}: blit 2: {error}"));
+                blit.end_encoding();
+                run(name, &cb);
+                let after = counters.metrics();
+                assert_eq!(
+                    (
+                        after.pass_start_barriers - before.pass_start_barriers,
+                        after.pass_home_barriers - before.pass_home_barriers,
+                        after.blit_barriers - before.blit_barriers,
+                        after.segment_end_barriers - before.segment_end_barriers,
+                        after.barriers - before.barriers,
+                    ),
+                    (1, 0, 2, 1, 4),
+                    "{name}: pass -> blit -> pass -> blit with GENERAL home drops 5 -> 4 barriers"
+                );
+                let out_ptr = out.contents().expect("a Shared buffer");
+                // SAFETY: `cb` retired and `out` is 256 bytes of Shared memory.
+                let readback = unsafe { std::slice::from_raw_parts(out_ptr.as_ptr(), 256) };
+                assert_eq!(
+                    readback,
+                    filled(&[51, 102, 204, 255], 64).as_slice(),
+                    "{name}: blit 1 read back pass 1 before pass 2 cleared a"
+                );
+                assert_eq!(
+                    read(&b, 0, 0, 4),
+                    filled(&[204, 51, 153, 255], 64),
+                    "{name}: blit 2 copied pass 2's clear of a"
+                );
+            },
+        );
     }
 }
