@@ -664,6 +664,11 @@ impl Target {
         self.layout != self.attachment.home
     }
 
+    /// The Vulkan load operation recorded for this attachment on the pass's first begin.
+    pub(crate) fn load_op(&self) -> vk::AttachmentLoadOp {
+        self.load
+    }
+
     /// The colour the pass clears it to, as its rendering's load clears it: `None` for an
     /// attachment the pass loads or does not care for, and for the stencil attachment.
     pub(crate) fn clear_color(&self) -> Option<vk::ClearColorValue> {

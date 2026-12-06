@@ -2887,12 +2887,11 @@ pub(crate) mod on_device {
             let queue = device.new_command_queue(4).expect("a queue");
             let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
             let counters = device.counters();
-            // The first command buffer's submission records two barriers more than the second's:
-            // its upload's, which moves the two new images from undefined to their home layouts
-            // in one and ends in the other, and one more where it clears a new image the runtime
-            // placed between its move and its home.
+            // Both new single-2D attachments are fully cleared by the first pass (`LoadAction::Clear`),
+            // so `WorkState::close` elides the eager `Upload::home` clears and upload barriers: both
+            // passes record the same 3 barriers (pass start, pass home, segment end).
             for (load, first, color_of, barriers) in [
-                (crate::LoadAction::Clear, 3, BLUE, 5),
+                (crate::LoadAction::Clear, 3, BLUE, 3),
                 (crate::LoadAction::Load, 6, WHITE, 3),
             ] {
                 settled(&device);
@@ -2907,7 +2906,11 @@ pub(crate) mod on_device {
                 encoder.end_encoding();
                 run(name, &command_buffer);
                 let after = counters.metrics();
-                let cleared = after.texture_clears > before.texture_clears;
+                assert_eq!(
+                    after.texture_clears - before.texture_clears,
+                    0,
+                    "{name}: {load:?}: full-extent clear elides eager upload zeroing"
+                );
                 assert_eq!(
                     (
                         after.submissions - before.submissions,
@@ -2915,9 +2918,8 @@ pub(crate) mod on_device {
                         after.passes - before.passes,
                         after.bytes_copied - before.bytes_copied,
                     ),
-                    (1, barriers + u64::from(cleared), 1, 0),
-                    "{name}: {load:?}: submissions, barriers (the first command buffer's upload \
-                     moves the new images from undefined to home and ends), passes, bytes copied"
+                    (1, barriers, 1, 0),
+                    "{name}: {load:?}: submissions, barriers, passes, bytes copied"
                 );
                 assert_eq!(read(&color, 4), texels(|_, _| color_of), "{name}: {load:?}");
                 if depth.unit().is_some() {
@@ -5210,6 +5212,193 @@ define <4 x float> @fragment(<4 x float> %rgba) {
                 );
                 println!("{name} {case}: the move to the loop in {images} image barriers");
             }
+        });
+    }
+
+    /// P3-1: Once a single-mip, single-layer 2D non-storage colour target has moved into the
+    /// attachment feedback layout in an earlier pass (`Image.feedback_hint`), subsequent passes
+    /// begin directly in `ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT` with zero mid-pass
+    /// `rendering_interrupts` and zero `other_barriers` on the first feedback draw, while still
+    /// ordering a later feedback draw after a prior write via `memory_barrier()`.
+    #[test]
+    fn every_device_reuses_feedback_layout_on_subsequent_passes_without_interrupt() {
+        let Some(library) = examples() else {
+            return;
+        };
+        let plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        let own = descriptor(&library, "own_pixel_fragment", PixelFormat::RGBA8Unorm);
+        each_device("feedback_hint", |name, _, device| {
+            if !device.core().feedback_loop {
+                println!("{name}: no feedback loop");
+                return;
+            }
+            (device.grant_indices(IndexClass::Texture, 4096, 2))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let plain = state(name, &device, &plain);
+            let reading = state(name, &device, &own);
+            let mut buffers = Buffers::new(&device);
+            let whole = [-1.0, -1.0, 3.0, -1.0, -1.0, 3.0];
+            let positions = buffers.of(&device, &floats(&[whole; 2].concat()));
+            let colors: Vec<f32> = [BLUE, [0.0, 1.0, 0.0, 0.0]]
+                .iter()
+                .flat_map(|c| [*c; 3].concat())
+                .collect();
+            let colors = buffers.of(&device, &floats(&colors));
+            let queue = device.new_command_queue(4).expect("a queue");
+            let color = readable(&device, PixelFormat::RGBA8Unorm, 1, 4096);
+            let counters = device.counters();
+
+            // Pass 1: first feedback read triggers feedback_moves and sets `feedback_hint`.
+            let cb1 = queue.command_buffer().expect("a command buffer");
+            let mut enc1 = (cb1.render_command_encoder(&pass(&color, None)))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            enc1.set_vertex_buffer(Some(&positions), 0, 0).unwrap();
+            enc1.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
+            enc1.set_fragment_texture(Some(&color), 0).unwrap();
+            enc1.set_render_pipeline_state(&reading).unwrap();
+            enc1.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0)
+                .unwrap();
+            enc1.end_encoding();
+            run(name, &cb1);
+            assert_eq!(
+                read(&color, 4),
+                texels(|_, _| [0.0, 1.0, 0.0, 1.0]),
+                "{name}: pass 1 clear black + green"
+            );
+
+            // Pass 2: target opens directly in ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT -> 0 interrupts.
+            settled(&device);
+            let before = counters.metrics();
+            let mut load_pass = pass(&color, None);
+            load_pass.color_attachments[0].load_action = crate::LoadAction::Load;
+            let cb2 = queue.command_buffer().expect("a command buffer");
+            let mut enc2 = (cb2.render_command_encoder(&load_pass))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            enc2.set_vertex_buffer(Some(&positions), 0, 0).unwrap();
+            enc2.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
+            enc2.set_fragment_texture(Some(&color), 0).unwrap();
+            enc2.set_render_pipeline_state(&reading).unwrap();
+            enc2.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
+                .unwrap();
+            enc2.end_encoding();
+            run(name, &cb2);
+            let after = counters.metrics();
+            assert_eq!(
+                (
+                    after.rendering_interrupts - before.rendering_interrupts,
+                    after.other_barriers - before.other_barriers,
+                    after.attachment_loop_reads - before.attachment_loop_reads,
+                ),
+                (0, 0, 1),
+                "{name}: pass 2 feedback read needs zero interrupts and zero other_barriers"
+            );
+            assert_eq!(
+                read(&color, 4),
+                texels(|_, _| [0.0, 1.0, 1.0, 1.0]),
+                "{name}: pass 2 loaded green + blue"
+            );
+
+            // Pass 3: prior draw + memory_barrier + feedback draw still orders via `ordered()`.
+            settled(&device);
+            let before3 = counters.metrics();
+            let cb3 = queue.command_buffer().expect("a command buffer");
+            let mut enc3 = (cb3.render_command_encoder(&pass(&color, None)))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            enc3.set_vertex_buffer(Some(&positions), 0, 0).unwrap();
+            enc3.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
+            enc3.set_fragment_texture(Some(&color), 0).unwrap();
+            enc3.set_render_pipeline_state(&plain).unwrap();
+            enc3.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
+                .unwrap();
+            enc3.memory_barrier().unwrap();
+            enc3.set_render_pipeline_state(&reading).unwrap();
+            enc3.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0)
+                .unwrap();
+            enc3.end_encoding();
+            run(name, &cb3);
+            let after3 = counters.metrics();
+            assert_eq!(
+                (
+                    after3.rendering_interrupts - before3.rendering_interrupts,
+                    after3.other_barriers - before3.other_barriers,
+                ),
+                (1, 1),
+                "{name}: pass 3 orders read after prior draw with exactly one ordered() interrupt"
+            );
+            assert_eq!(
+                read(&color, 4),
+                texels(|_, _| [0.0, 1.0, 1.0, 1.0]),
+                "{name}: pass 3 blue + green"
+            );
+        });
+    }
+
+    /// P3-3: A newly created single-2D texture whose very first pass clears the whole extent
+    /// elides the eager `Upload::home` GPU clear (`texture_clears == 0`), while a fresh texture
+    /// whose first pass uses `LoadAction::Load` still zeroes first.
+    #[test]
+    fn every_device_elides_initial_texture_clear_when_first_pass_clears_whole_image() {
+        each_device("lazy_texture_clear", |name, _, device| {
+            let counters = device.counters();
+            let queue = device.new_command_queue(4).expect("a queue");
+
+            // Case 1: full-extent `LoadAction::Clear` elides `Upload::home` clear.
+            settled(&device);
+            let before_clear = counters.metrics();
+            let cleared = target(
+                &device,
+                PixelFormat::RGBA8Unorm,
+                TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ,
+            );
+            let mut clear_desc = pass(&cleared, None);
+            clear_desc.color_attachments[0].clear_color =
+                crate::ClearColor::new(0.0, 0.0, 1.0, 1.0);
+            let cb1 = queue.command_buffer().expect("a command buffer");
+            cb1.render_command_encoder(&clear_desc)
+                .unwrap_or_else(|error| panic!("{name}: {error}"))
+                .end_encoding();
+            run(name, &cb1);
+            let after_clear = counters.metrics();
+            assert_eq!(
+                (
+                    after_clear.texture_clears - before_clear.texture_clears,
+                    after_clear.texture_clear_barriers - before_clear.texture_clear_barriers,
+                ),
+                (0, 0),
+                "{name}: full-extent Clear pass elides upload clear"
+            );
+            assert_eq!(
+                read(&cleared, 4),
+                texels(|_, _| BLUE),
+                "{name}: cleared pixels written cleanly from UNDEFINED"
+            );
+
+            // Case 2: `LoadAction::Load` on a fresh texture still runs the initial zero clear.
+            settled(&device);
+            let before_load = counters.metrics();
+            let loaded = target(
+                &device,
+                PixelFormat::RGBA8Unorm,
+                TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ,
+            );
+            let mut load_desc = pass(&loaded, None);
+            load_desc.color_attachments[0].load_action = crate::LoadAction::Load;
+            let cb2 = queue.command_buffer().expect("a command buffer");
+            cb2.render_command_encoder(&load_desc)
+                .unwrap_or_else(|error| panic!("{name}: {error}"))
+                .end_encoding();
+            run(name, &cb2);
+            let after_load = counters.metrics();
+            assert_eq!(
+                after_load.texture_clears - before_load.texture_clears,
+                1,
+                "{name}: LoadAction::Load still zeroes the fresh texture first"
+            );
+            assert_eq!(
+                read(&loaded, 4),
+                texels(|_, _| [0.0, 0.0, 0.0, 0.0]),
+                "{name}: loaded fresh texture reads exact zeros"
+            );
         });
     }
 

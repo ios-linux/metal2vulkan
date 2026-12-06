@@ -598,6 +598,10 @@ pub(crate) struct Image {
     /// exported surface's plane in place is moved by its making's command buffer instead, on the
     /// submit thread ([`making_move`](Self::making_move)).
     homed: AtomicBool,
+    /// Sticky hint set once a render pass moves this image into `ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT`
+    /// (`RenderCommandEncoder::feedback_moves`), allowing subsequent single-2D passes to begin
+    /// directly in the feedback layout and avoid mid-pass `vkCmdEndRendering` interrupts.
+    feedback_hint: AtomicBool,
     /// How the move home zeroes it, for an image the runtime places for a texture of its own
     /// (`Source::Plain` and `Source::Managed`); `None` for every other image.
     zero: Option<Zero>,
@@ -1089,6 +1093,13 @@ impl Image {
         self.homed.store(false, Ordering::Relaxed);
     }
 
+    /// Marks the image as moved out of its initial layout by a full-extent overwrite pass in the
+    /// submitted command buffer so [`WorkState::take_uploads`](crate::submit) skips the eager
+    /// upload clear and move home.
+    pub(crate) fn claim_homed(&self) -> bool {
+        self.homed.swap(true, Ordering::Relaxed)
+    }
+
     /// The layout a copy names the image in, for `transfer`, its role's transfer layout: home,
     /// general, for an image whose move home starts preinitialized (a linear image over a buffer
     /// in place), which stays in a host-accessible layout through every use, copies included, so
@@ -1158,6 +1169,7 @@ impl Image {
             stand_ins: None,
             first: vk::ImageLayout::UNDEFINED,
             homed: AtomicBool::new(false),
+            feedback_hint: AtomicBool::new(false),
             released: Mutex::new(None),
             zero: None,
             foreign: None,
@@ -1791,6 +1803,7 @@ impl Device {
             first: vk::ImageLayout::UNDEFINED,
             // No move home until the consumer acquires it.
             homed: AtomicBool::new(true),
+            feedback_hint: AtomicBool::new(false),
             released: Mutex::new(None),
             foreign: None,
             zero: None,
@@ -2126,6 +2139,7 @@ impl Device {
             foreign,
             // Unmoved, it owes the uploads no move (`crate::alias`).
             homed: AtomicBool::new(unmoved),
+            feedback_hint: AtomicBool::new(false),
             released: Mutex::new(None),
             zero,
             drawable: None,
@@ -4814,7 +4828,7 @@ impl TextureInner {
     }
 
     /// Its image: its own, or a view's parent's; `None` for a texture buffer.
-    fn image_of(&self) -> Option<&Arc<Image>> {
+    pub(crate) fn image_of(&self) -> Option<&Arc<Image>> {
         match &self.body {
             Body::Image(image) => Some(image),
             Body::Texels(_) => None,
@@ -5830,6 +5844,68 @@ pub(crate) trait TextureObject {
     /// the image's shadow.
     fn looped(&self) -> bool {
         self.object().image_of().is_some_and(|image| image.looped())
+    }
+
+    /// Sticky hint indicating a prior render pass already moved this image to the feedback layout.
+    fn feedback_hint(&self) -> bool {
+        self.object()
+            .image_of()
+            .is_some_and(|image| image.feedback_hint.load(Ordering::Relaxed))
+    }
+
+    /// Records that a render pass moved this image into `ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT`.
+    fn mark_feedback_hint(&self) {
+        if let Some(image) = self.object().image_of() {
+            image.feedback_hint.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether the underlying image carries a storage view (whose layout is `GENERAL`).
+    fn has_storage(&self) -> bool {
+        self.object()
+            .image_of()
+            .is_some_and(|image| image.storage.is_some())
+    }
+
+    /// Whether the underlying root image is a single-mip, single-layer 2D (or 2D multisample) image.
+    fn is_single_2d(&self) -> bool {
+        let root = match &self.object().view {
+            Some(view) => &view.parent.descriptor,
+            None => &self.object().descriptor,
+        };
+        root.mipmap_level_count == 1
+            && root.array_length == 1
+            && root.depth == 1
+            && matches!(
+                root.texture_type,
+                TextureType::Type2D | TextureType::Type2DMultisample
+            )
+    }
+
+    /// Whether the underlying image queues an initial zeroing clear on its first move home.
+    fn has_zero(&self) -> bool {
+        self.object()
+            .image_of()
+            .is_some_and(|image| image.zero.is_some())
+    }
+
+    /// Whether the underlying image has already been moved out of its initial layout.
+    fn is_homed(&self) -> bool {
+        self.object()
+            .image_of()
+            .is_some_and(|image| image.homed.load(Ordering::Relaxed))
+    }
+
+    /// Every aspect of the underlying image's format.
+    fn image_aspects(&self) -> vk::ImageAspectFlags {
+        self.object()
+            .image_of()
+            .map_or(vk::ImageAspectFlags::empty(), |image| image.aspects)
+    }
+
+    /// The underlying image handle, or `None` for a texture buffer.
+    fn image_arc(&self) -> Option<&Arc<Image>> {
+        self.object().image_of()
     }
 
     /// Its resource id while a draw reads an attachment through it: its second element's, at its
@@ -7548,6 +7624,7 @@ impl Device {
             // A Direct3D 11 plane owes no move: each acquire takes it from the general layout
             // (`Image::handed`). An exported one's is its making's (`Image::making_move`).
             homed: AtomicBool::new(general),
+            feedback_hint: AtomicBool::new(false),
             released: Mutex::new(None),
             foreign: None,
             zero: None,

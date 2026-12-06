@@ -81,7 +81,7 @@ use crate::staging::{At, Oldest, Region, Stage, Staging, REGION_LEN};
 use crate::texture::{Homing, Image, OverCopy, TextureInner, TextureObject, Zeroing};
 use crate::times;
 use ash::vk;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 
@@ -614,6 +614,11 @@ struct Batch {
     /// The first failed call recording a command buffer of moves that leads a segment of it
     /// (`crate::alias::stage`), which loses the device.
     lost: Option<DeviceLoss>,
+    /// Images already referenced by earlier segments staged into this batch (`Arc::as_ptr` as `usize`).
+    seen_images: HashSet<usize>,
+    /// Un-homed images whose first use in this batch is a full-extent `Clear`/`DontCare` pass
+    /// transitioning from `UNDEFINED`, allowing `take_uploads` to skip their eager upload clear.
+    elided_homes: HashSet<usize>,
 }
 
 /// What a batch flushes before it is submitted, where the Shared type is not host-coherent
@@ -1632,6 +1637,7 @@ impl WorkState {
         released: &AtomicU64,
         value: u64,
         through: u64,
+        elided_homes: Option<&HashSet<usize>>,
     ) -> Vec<Upload> {
         let within = (self.sealed.iter())
             .take_while(|upload| upload.number <= through)
@@ -1661,6 +1667,10 @@ impl WorkState {
                 }
             }
             for image in upload.homes.drain(..).filter_map(|home| home.upgrade()) {
+                if elided_homes.is_some_and(|set| set.contains(&(Arc::as_ptr(&image) as usize))) {
+                    image.claim_homed();
+                    continue;
+                }
                 // One an upload copied to or from was moved before its copy, and is held.
                 if let Some(homing) = image.homing() {
                     homes.push(homing);
@@ -2040,6 +2050,8 @@ impl WorkState {
             handed: Vec::new(),
             flushes: None,
             lost: None,
+            seen_images: HashSet::new(),
+            elided_homes: HashSet::new(),
         });
         if leads {
             group.run = group.run.saturating_add(run.unwrap_or(u64::MAX));
@@ -2050,6 +2062,17 @@ impl WorkState {
                 group.unseen = 0;
             }
             group.unseen += 1;
+            for image in &pending.gpu.first_overwrites {
+                let key = Arc::as_ptr(image) as usize;
+                if !group.seen_images.contains(&key) {
+                    group.elided_homes.insert(key);
+                }
+            }
+        }
+        for texture in &pending.gpu.kept.textures {
+            if let Some(image) = texture.image_of() {
+                group.seen_images.insert(Arc::as_ptr(image) as usize);
+            }
         }
         group.leans.join(&segment.overs);
         if let Some(coherence::Recorded {
@@ -2263,7 +2286,7 @@ impl WorkState {
             .extend((batch.finished.iter()).map(|(_, pending, _)| (pending.seq, pending.value)));
         (self.carried)
             .extend((batch.finished.iter()).map(|(_, pending, _)| (pending.seq, pending.value)));
-        let uploads = self.take_uploads(core, released, value, through);
+        let uploads = self.take_uploads(core, released, value, through, Some(&batch.elided_homes));
         Some((value, uploads, batch))
     }
 
@@ -2586,7 +2609,7 @@ fn pass<'a>(core: &'a Core, mut state: MutexGuard<'a, WorkState>) -> MutexGuard<
     }
     if state.flush > 0 && !sent {
         let value = state.progress + 1;
-        let uploads = state.take_uploads(core, &work.released, value, 0);
+        let uploads = state.take_uploads(core, &work.released, value, 0, None);
         if !uploads.is_empty() {
             state.progress = value;
             drop(state);
@@ -2658,6 +2681,8 @@ impl Batch {
             handed: Vec::new(),
             flushes: None,
             lost: None,
+            seen_images: HashSet::new(),
+            elided_homes: HashSet::new(),
         }
     }
 }

@@ -419,6 +419,11 @@ pub(crate) struct Gpu {
     /// boxed from its make. `None` where the type is host-coherent: one pointer, as each hand-off
     /// moves the command buffer by value.
     pub(crate) coherence: Option<Box<coherence::Recorded>>,
+    /// Images whose very first use in segment 0 of this command buffer is a full-extent
+    /// `LoadAction::Clear` or `LoadAction::DontCare` render pass transitioning from `UNDEFINED`.
+    /// When the submit thread sees no earlier command in the same batch reading the image, it
+    /// skips the eager `Upload::home` clear and marks the image homed (`Image::claim_homed`).
+    pub(crate) first_overwrites: Vec<Arc<Image>>,
 }
 
 /// Whether `segments` hold nothing for the GPU: no commands, wait or signal ([`Gpu::is_empty`]).
@@ -568,6 +573,7 @@ impl CommandBuffer {
                             queries: Queries::default(),
                             sets: crate::bound::Sets::default(),
                             coherence,
+                            first_overwrites: Vec::new(),
                         },
                         handlers: Handlers {
                             scheduled: Vec::new(),
@@ -1705,6 +1711,33 @@ impl Building {
         self.gpu.coherence.as_deref_mut()
     }
 
+    /// Whether the encoder is still recording into the command buffer's first segment (segment 0).
+    pub(crate) fn is_first_segment(&self) -> bool {
+        self.gpu.segments.len() == 1
+    }
+
+    /// Whether any earlier command in this command buffer has already referenced `image`.
+    pub(crate) fn keeps_image(&self, image: &Arc<Image>) -> bool {
+        self.gpu
+            .kept
+            .textures
+            .iter()
+            .any(|texture| texture.image_of().is_some_and(|held| Arc::ptr_eq(held, image)))
+            || self.gpu.images.iter().any(|held| Arc::ptr_eq(held, image))
+    }
+
+    /// Records `image` as fully overwritten before any prior use in segment 0 of this command buffer.
+    pub(crate) fn record_first_overwrite(&mut self, image: Arc<Image>) {
+        if !self
+            .gpu
+            .first_overwrites
+            .iter()
+            .any(|held| Arc::ptr_eq(held, &image))
+        {
+            self.gpu.first_overwrites.push(image);
+        }
+    }
+
     /// A dispatch wrote: an indirect dispatch after it needs a barrier that reaches its
     /// argument read.
     pub(crate) fn wrote(&mut self) {
@@ -2429,12 +2462,13 @@ pub(crate) fn retire(
         queries,
         sets,
         coherence: _,
+        first_overwrites,
     } = gpu;
     if let Some(recorder) = recorder {
         core.recorders.give_back(core, recorder);
     }
     ring.give_back(core);
-    drop((segments, blocks, images, fences, executed));
+    drop((segments, blocks, images, fences, executed, first_overwrites));
     queries.give_back(core);
     sets.give_back(core);
     kept.clear();
