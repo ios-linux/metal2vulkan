@@ -17,7 +17,9 @@ use crate::command::Pushed;
 use crate::complete::Round;
 use crate::counters::{stage_bucket, STAGE_BUCKETS};
 use crate::queue::next_run;
-use crate::submit::{apart, joins, GROUP_RUN, UNSEEN_JOINS};
+use crate::submit::{
+    apart, apart_within, joins, joins_within, room_within, GROUP_RUN, UNSEEN_JOINS,
+};
 use crate::times::{Spans, SPANS_KEPT};
 
 /// A span from a scheduling to a GPU start lies under the GPU spans kept as their union clipped
@@ -112,6 +114,19 @@ fn a_command_buffer_joins_a_group_only_within_the_bound_tested_again_at_the_send
         !apart(1, None) && !apart(1, Some(u64::MAX)),
         "one member is one submission"
     );
+
+    // P5-3: configurable group_run_nanos widens joins/apart/room past the 16 ms default.
+    let wide = 64 * ms;
+    assert!(!joins(20 * ms, 1, Some(20 * ms)), "20+20 ms exceeds 16 ms");
+    assert!(joins_within(20 * ms, 1, Some(20 * ms), wide), "20+20 ms fits 64 ms");
+    assert!(!joins_within(40 * ms, 1, Some(30 * ms), wide), "40+30 ms exceeds 64 ms");
+    assert!(apart(3, Some(20 * ms)), "3x20 ms splits under 16 ms");
+    assert!(!apart_within(3, Some(20 * ms), wide), "3x20 ms batches under 64 ms");
+    let mut in_flight = std::collections::VecDeque::new();
+    in_flight.push_back((1, 20 * ms));
+    in_flight.push_back((2, 20 * ms));
+    assert!(!room_within(&in_flight, 20 * ms, GROUP_RUN), "behind=40 ms exceeds 16 ms");
+    assert!(room_within(&in_flight, 20 * ms, wide), "behind=40 ms fits 64 ms");
 }
 
 /// A queue's expected GPU run: its first command buffer's run; a longer run raises it at once, a

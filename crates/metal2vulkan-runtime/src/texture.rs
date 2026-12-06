@@ -1019,17 +1019,16 @@ impl Image {
             // image made with external memory info names the preinitialized layout. An acquire of
             // one alone would leave undefined "the contents of any portion of another resource
             // which aliases memory that is bound to" it.
+            let host_stage =
+                vk::PipelineStageFlags2::ALL_COMMANDS | vk::PipelineStageFlags2::HOST;
+            let host_access =
+                every | vk::AccessFlags2::HOST_WRITE | vk::AccessFlags2::HOST_READ;
             let Some((buffer, offset, size)) = self.foreign else {
-                let first = if self.first == vk::ImageLayout::UNDEFINED
-                    && matches!(self._under, Some(Under::Buffer { .. }))
-                {
-                    first
-                        .dst_stage_mask(
-                            vk::PipelineStageFlags2::ALL_COMMANDS | vk::PipelineStageFlags2::HOST,
-                        )
-                        .dst_access_mask(
-                            every | vk::AccessFlags2::HOST_WRITE | vk::AccessFlags2::HOST_READ,
-                        )
+                // Any image aliased over a buffer (whether UNDEFINED or PREINITIALIZED) makes its
+                // layout transition visible to both GPU commands and subsequent host reads/writes
+                // so a home-only upload requires no separate global Reach::Host barrier.
+                let first = if matches!(self._under, Some(Under::Buffer { .. })) {
+                    first.dst_stage_mask(host_stage).dst_access_mask(host_access)
                 } else {
                     first
                 };
@@ -1039,11 +1038,14 @@ impl Image {
                     zero: None,
                 });
             };
-            let first = first.old_layout(self.home);
+            let first = first
+                .old_layout(self.home)
+                .dst_stage_mask(host_stage)
+                .dst_access_mask(host_access);
             let family = self.core.family;
             let acquire = vk::BufferMemoryBarrier2::default()
-                .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                .dst_access_mask(every)
+                .dst_stage_mask(host_stage)
+                .dst_access_mask(host_access)
                 .src_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
                 .dst_queue_family_index(family)
                 .buffer(buffer)
