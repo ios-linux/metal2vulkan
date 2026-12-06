@@ -195,13 +195,13 @@ fn is_single_slab(slabs: Option<Slabs>, size: [u32; 3]) -> bool {
 }
 
 fn is_aliased_buf(buffer: &Buffer) -> bool {
-    buffer.object().heap.is_some()
+    buffer.object().placement().is_some()
 }
 
 fn is_aliased_tex(texture: &Texture) -> bool {
-    texture.object().heap.is_some()
+    texture.object().placement().is_some()
         || texture.in_place().is_some()
-        || texture.surface()
+        || texture.object().image_of().is_some_and(|image| image.surface())
         || texture.copied_over().is_some()
 }
 
