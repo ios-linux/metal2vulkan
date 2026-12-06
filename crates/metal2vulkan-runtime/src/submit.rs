@@ -445,7 +445,7 @@ impl Upload {
     /// [`Metrics::external_acquires`](crate::Metrics::external_acquires)), and where any is
     /// zeroed, its zeroing after that barrier and its move home in a second, each counted in
     /// `core`'s counters; the upload holds each image.
-    fn home(&self, core: &Core, homes: &[Homing]) {
+    fn home(&self, core: &Core, homes: &[Homing], defer_general_clear_barrier: bool) {
         if homes.is_empty() {
             return;
         }
@@ -475,9 +475,15 @@ impl Upload {
         let zeros = fill::made(core);
         for zeroing in &zeroings {
             // SAFETY: as above, outside any render pass; the first barrier moved the image to
-            // the transfer destination layout.
+            // `zeroing.layout`.
             unsafe { zeroing.record(device, self.command, zeros) };
             core.counters.texture_cleared(zeroing.bytes);
+        }
+        // When every zeroed image is already in its `GENERAL` home layout and this upload batch
+        // will emit the trailing `Reach::Host` barrier before any subsequent command buffer runs,
+        // skip the redundant intermediate `TextureClearBarriers` drain.
+        if defer_general_clear_barrier && zeroings.iter().all(|zeroing| zeroing.in_home_layout) {
+            return;
         }
         let moves: Vec<_> = zeroings.iter().map(|zeroing| zeroing.home).collect();
         barrier(moves.as_slice(), &[]);
@@ -1047,7 +1053,7 @@ impl Work {
                 _ => None,
             })
             .collect();
-        upload.home(core, &homes);
+        upload.home(core, &homes, false);
         record(device, upload);
         upload.entries += 1;
         upload.writes = true;
@@ -1701,8 +1707,9 @@ impl WorkState {
                 }
             }
         }
+        let has_writes = taken.iter().any(|upload| upload.writes);
         if let (false, Some(last)) = (homes.is_empty(), taken.last_mut()) {
-            last.home(core, &homes);
+            last.home(core, &homes, has_writes);
             last.entries += 1;
             last.held.extend(held);
         }

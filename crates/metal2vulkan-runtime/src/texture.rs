@@ -514,16 +514,42 @@ struct View {
     extended: bool,
 }
 
+/// Maximum derived `VkImageView` handles cached on an `Image` to avoid repeated
+/// `vkCreateImageView` queue-lock stalls on Lavapipe for per-frame `newTextureView` calls.
+const MAX_CACHED_DERIVED_VIEWS: usize = 8;
+
+/// Cache key for a derived `VkImageView` owned by an [`Image`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DerivedViewKey {
+    view_type: vk::ImageViewType,
+    format: vk::Format,
+    components: [vk::ComponentSwizzle; 4],
+    aspect: vk::ImageAspectFlags,
+    base_mip_level: u32,
+    level_count: u32,
+    base_array_layer: u32,
+    layer_count: u32,
+    usage: Option<vk::ImageUsageFlags>,
+}
+
 /// A texture view's image views, which the reaper frees once the view is gone.
 struct Views {
     core: Arc<Core>,
     sampled: Option<vk::ImageView>,
     storage: Option<vk::ImageView>,
+    owned_sampled: bool,
+    owned_storage: bool,
 }
 
 impl Drop for Views {
     fn drop(&mut self) {
-        (self.core.pool).release(&self.core, Free::Views([self.sampled, self.storage]));
+        (self.core.pool).release(
+            &self.core,
+            Free::Views([
+                self.owned_sampled.then_some(self.sampled).flatten(),
+                self.owned_storage.then_some(self.storage).flatten(),
+            ]),
+        );
     }
 }
 
@@ -549,6 +575,9 @@ pub(crate) struct Image {
     /// The view of the storage-texture array's element, where shaders write it and the device
     /// stores its format through a storage image without a format.
     storage: Option<vk::ImageView>,
+    /// Bounded cache of derived `VkImageView` handles created by `new_texture_view_with_swizzle`,
+    /// destroyed via `Free::LevelViews` on `Image::drop` strictly before the `VkImage`.
+    derived_views: Mutex<Vec<(DerivedViewKey, vk::ImageView)>>,
     /// The layout the image is in outside a copy, which its elements name.
     home: vk::ImageLayout,
     /// A draw may read an attachment of its own pass through a texture over the image (a colour
@@ -821,8 +850,12 @@ pub(crate) struct Zeroing {
     pub(crate) aspects: vk::ImageAspectFlags,
     pub(crate) zero: Zero,
     pub(crate) bytes: u64,
-    /// The move from the transfer destination layout to the image's home layout, after the
-    /// zeroing's writes.
+    /// Layout in which `record` clears/copies the image (`GENERAL` under `prefer_general_layout`
+    /// when the image's home layout is `GENERAL`, else `TRANSFER_DST_OPTIMAL`).
+    pub(crate) layout: vk::ImageLayout,
+    /// True when `layout` already equals the image's home layout (no layout transition required).
+    pub(crate) in_home_layout: bool,
+    /// The move from `layout` to the image's home layout, after the zeroing's writes.
     pub(crate) home: vk::ImageMemoryBarrier2<'static>,
 }
 
@@ -833,15 +866,15 @@ impl Zeroing {
     /// # Safety
     ///
     /// `command` is recording, outside a render pass; the image is the device's, live until the
-    /// command completes, and in the transfer destination layout (its move [`Homing::first`]
-    /// recorded); `zeros` is the device's zero source.
+    /// command completes, and in `self.layout` (its move [`Homing::first`] recorded); `zeros` is
+    /// the device's zero source.
     pub(crate) unsafe fn record(
         &self,
         device: &ash::Device,
         command: vk::CommandBuffer,
         zeros: vk::Buffer,
     ) {
-        let layout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+        let layout = self.layout;
         let range = [whole(self.aspects)];
         // SAFETY: the caller's contract. Every image the runtime makes has transfer-destination
         // usage, which its format query checked.
@@ -1059,10 +1092,15 @@ impl Image {
                 zero: None,
             });
         };
-        // Cleared or copied over in the transfer destination layout, then moved home: the
-        // clears and copies are transfers (`VK_PIPELINE_STAGE_2_CLEAR_BIT` is in
-        // `ALL_TRANSFER`).
-        let transfer = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+        // Cleared or copied over in `GENERAL` directly when `prefer_general_layout` keeps this
+        // image homed in `GENERAL`, else in `TRANSFER_DST_OPTIMAL`, then made visible to later
+        // commands (`VK_PIPELINE_STAGE_2_CLEAR_BIT` is in `ALL_TRANSFER`).
+        let in_home_layout =
+            self.core.prefer_general_layout && self.home == vk::ImageLayout::GENERAL;
+        let transfer = match in_home_layout {
+            true => vk::ImageLayout::GENERAL,
+            false => vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+        };
         Some(Homing {
             first: barrier
                 .src_stage_mask(vk::PipelineStageFlags2::NONE)
@@ -1077,6 +1115,8 @@ impl Image {
                 aspects: self.aspects,
                 zero,
                 bytes: self.bytes,
+                layout: transfer,
+                in_home_layout,
                 home: barrier
                     .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
                     .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
@@ -1166,6 +1206,7 @@ impl Image {
             sampled_is_attachment: false,
             pool_key: None,
             storage: None,
+            derived_views: Mutex::new(Vec::new()),
             home: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             attachment_reads: false,
             shadowing: None,
@@ -1190,6 +1231,61 @@ impl Image {
         *shadow = Some(made);
         Ok(Some(image))
     }
+    /// Returns a derived `VkImageView` for this image, reusing a bounded per-`Image` cache to
+    /// avoid repeated `vkCreateImageView` calls (which contend on Lavapipe's queue lock).
+    /// Returns `(view, owned_by_caller)` where `false` means the view is owned by `self` and
+    /// destroyed on `Image::drop` strictly before `self.image`.
+    ///
+    /// # Safety
+    ///
+    /// Same safety invariants as [`image_view`].
+    unsafe fn cached_view(
+        &self,
+        view_type: vk::ImageViewType,
+        format: vk::Format,
+        components: vk::ComponentMapping,
+        range: vk::ImageSubresourceRange,
+        usage: Option<vk::ImageUsageFlags>,
+    ) -> Result<(vk::ImageView, bool), Error> {
+        let key = DerivedViewKey {
+            view_type,
+            format,
+            components: [components.r, components.g, components.b, components.a],
+            aspect: range.aspect_mask,
+            base_mip_level: range.base_mip_level,
+            level_count: range.level_count,
+            base_array_layer: range.base_array_layer,
+            layer_count: range.layer_count,
+            usage,
+        };
+        if let Some(&(_, view)) = lock(&self.derived_views).iter().find(|&&(k, _)| k == key) {
+            return Ok((view, false));
+        }
+        // SAFETY: caller's contract.
+        let view = unsafe {
+            image_view(
+                &self.core,
+                self.image,
+                view_type,
+                format,
+                components,
+                range,
+                usage,
+            )
+        }?;
+        let mut cache = lock(&self.derived_views);
+        if let Some(&(_, existing)) = cache.iter().find(|&&(k, _)| k == key) {
+            drop(cache);
+            // SAFETY: `view` was never exposed to any descriptor set or command buffer.
+            unsafe { self.core.device.destroy_image_view(view, None) };
+            return Ok((existing, false));
+        }
+        if cache.len() < MAX_CACHED_DERIVED_VIEWS {
+            cache.push((key, view));
+            return Ok((view, false));
+        }
+        Ok((view, true))
+    }
 }
 
 impl Drop for Image {
@@ -1197,6 +1293,18 @@ impl Drop for Image {
         let released = (self.released.get_mut())
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
+        let extra: Vec<vk::ImageView> = (self.derived_views.get_mut())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain(..)
+            .map(|(_, view)| view)
+            .collect();
+        if !extra.is_empty() {
+            // Release cached derived views strictly ahead of the image under the same retirement
+            // mark so every `VkImageView` is destroyed before its `VkImage`.
+            self.core
+                .pool
+                .release_marked(&self.core, Free::LevelViews(extra), released);
+        }
         let free = match self.shadow {
             true => Free::Shadow {
                 image: self.image,
@@ -1813,6 +1921,7 @@ impl Device {
             sampled_is_attachment,
             pool_key: None,
             storage,
+            derived_views: Mutex::new(Vec::new()),
             home: plan.home,
             attachment_reads: false,
             shadowing: None,
@@ -2156,6 +2265,7 @@ impl Device {
                     && bytes <= MAX_ENTRY_BYTES
             }),
             storage,
+            derived_views: Mutex::new(Vec::new()),
             home,
             attachment_reads,
             shadowing,
@@ -5295,7 +5405,7 @@ impl Texture {
             base_array_layer: base[1],
             layer_count: shape.layers,
         };
-        let image = inner.imaged().image;
+        let imaged = inner.imaged();
         let make = |(components, aspect, role): (_, _, vk::ImageUsageFlags)| {
             let stored = role == vk::ImageUsageFlags::STORAGE;
             let view_type = match stored {
@@ -5308,17 +5418,7 @@ impl Texture {
             };
             // SAFETY: the image is bound, lists the view's format, has the view's usage, and holds
             // the range: the texture's levels and layers hold the view's.
-            unsafe {
-                image_view(
-                    core,
-                    image,
-                    view_type,
-                    format,
-                    components,
-                    range(aspect),
-                    usage,
-                )
-            }
+            unsafe { imaged.cached_view(view_type, format, components, range(aspect), usage) }
         };
         let sampled_role =
             vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
@@ -5332,10 +5432,20 @@ impl Texture {
             core: Arc::clone(core),
             sampled: None,
             storage: None,
+            owned_sampled: false,
+            owned_storage: false,
         };
         let mut made = || {
-            views.sampled = sampled.map(make).transpose()?;
-            views.storage = storage.map(make).transpose()?;
+            if let Some(spec) = sampled {
+                let (view, owned) = make(spec)?;
+                views.sampled = Some(view);
+                views.owned_sampled = owned;
+            }
+            if let Some(spec) = storage {
+                let (view, owned) = make(spec)?;
+                views.storage = Some(view);
+                views.owned_storage = owned;
+            }
             Ok::<_, Error>(())
         };
         let made = made();
@@ -7683,6 +7793,7 @@ impl Device {
             sampled_is_attachment: sampled_is_attachment && made.format == plan.format,
             pool_key: None,
             storage,
+            derived_views: Mutex::new(Vec::new()),
             home,
             attachment_reads: looped || shadowing.is_some(),
             shadowing,
