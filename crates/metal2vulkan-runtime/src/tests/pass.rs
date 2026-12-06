@@ -1306,7 +1306,7 @@ mod on_device {
             },
             |name, _, device| {
                 let first = IndexClass::Texture.range().start;
-                (device.grant_indices(IndexClass::Texture, first, 2)).expect("a grant");
+                (device.grant_indices(IndexClass::Texture, first, 5)).expect("a grant");
                 let read_render = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
                 let a = texture(
                     &device,
