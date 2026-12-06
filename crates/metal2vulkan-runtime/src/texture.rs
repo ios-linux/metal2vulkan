@@ -43,6 +43,7 @@
 use crate::alias::{Moved, Placement};
 use crate::arrays::{Owner, ResourceId};
 use crate::buffer::{Buffer, BufferInner, BufferObject};
+use crate::texture_pool::{PooledTexture, TexturePoolKey, MAX_ENTRY_BYTES};
 use crate::coherence::Point;
 use crate::copy_out;
 use crate::counters::{Counters, Gauge, Metric, OverCause, OverCopyKind, Part, Site};
@@ -542,6 +543,9 @@ pub(crate) struct Image {
     /// identity swizzle, full image aspects, attachment usage) and can be reused directly by
     /// [`TextureObject::attachment_view`] with `Attachment.held = None`.
     sampled_is_attachment: bool,
+    /// When `Some`, this plain Private 2D image and its default views return to
+    /// [`crate::texture_pool::TexturePool`] after GPU retirement instead of being destroyed.
+    pool_key: Option<TexturePoolKey>,
     /// The view of the storage-texture array's element, where shaders write it and the device
     /// stores its format through a storage image without a format.
     storage: Option<vk::ImageView>,
@@ -1155,6 +1159,7 @@ impl Image {
             bytes,
             sampled: None,
             sampled_is_attachment: false,
+            pool_key: None,
             storage: None,
             home: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             attachment_reads: false,
@@ -1193,10 +1198,22 @@ impl Drop for Image {
                 backing: self.backing,
                 bytes: self.bytes,
             },
-            false => Free::Texture {
-                views: [self.sampled, self.storage],
-                image: self.image,
-                backing: self.backing,
+            false => match self.pool_key {
+                Some(key) if self.core.texture_pool.enabled() => {
+                    Free::RecyclableTexture(Box::new(PooledTexture::new(
+                        key,
+                        self.image,
+                        self.backing,
+                        self.bytes,
+                        [self.sampled, self.storage],
+                        self.sampled_is_attachment,
+                    )))
+                }
+                _ => Free::Texture {
+                    views: [self.sampled, self.storage],
+                    image: self.image,
+                    backing: self.backing,
+                },
             },
         };
         self.core.pool.release_marked(&self.core, free, released);
@@ -1788,6 +1805,7 @@ impl Device {
             bytes: 0,
             sampled,
             sampled_is_attachment,
+            pool_key: None,
             storage,
             home: plan.home,
             attachment_reads: false,
@@ -1930,6 +1948,7 @@ impl Device {
         let (mut named, mut first, mut home) = (named, first, home);
         // A texture the runtime places reads zero until written ([`Zero`]): not one in a heap's
         // memory or over a buffer's bytes.
+        let plain = matches!(source, Source::Plain);
         let placed = matches!(source, Source::Plain | Source::Managed(..));
         // Over a dma-buf's import in place, the import's buffer and the image's offset in it.
         let mut acquired = None;
@@ -2025,9 +2044,15 @@ impl Device {
                 (bind, Some(under))
             }
         };
+        let pool_key = (plain && core.texture_pool.enabled())
+            .then(|| TexturePoolKey::of(&d, usage))
+            .flatten();
         // SAFETY: the device is live, and `plan` was checked against its image format query; a
         // heap's or a buffer's block is the device's, and the texture holds it.
-        let mut made = unsafe { make(core, &d, &shape, &plan, bind) };
+        let mut made = match pool_key.and_then(|key| core.texture_pool.take(key)) {
+            Some(recycled) => Ok(recycled.into_objects()),
+            None => unsafe { make(core, &d, &shape, &plan, bind) },
+        };
         // Where the linear image with the feedback usage does not lie as the texture's bytes do,
         // the one without it may: a draw then reads it through its shadow (`Plan::linear_loop`).
         if matches!(made, Err(Unmade::Unfit(_))) && plan.linear_loop {
@@ -2117,6 +2142,10 @@ impl Device {
             bytes,
             sampled,
             sampled_is_attachment,
+            pool_key: pool_key.filter(|_| {
+                matches!(backing, Backing::Placed(_) | Backing::Own(_, _, 0))
+                    && bytes <= MAX_ENTRY_BYTES
+            }),
             storage,
             home,
             attachment_reads,
@@ -4009,11 +4038,22 @@ impl Made {
         // its own length where it is longer than a block.
         let placed = dedicated.requires_dedicated_allocation == vk::FALSE
             && bits & (1 << core.memory_type(MemoryClass::Private)) != 0;
-        // Where the device-local memory has no texture block left, memory of its own.
+        // Where the device-local memory has no texture block left, drain pooled textures and retry
+        // once before falling back to memory of its own.
         let pooled = match placed && matches!(bind, Bind::Pooled) {
             true => match (core.places).place(core, requirements.size, requirements.alignment) {
                 Ok(found) => Some(found),
-                Err(error) if error.is_out_of_device_memory() => None,
+                Err(error) if error.is_out_of_device_memory() => {
+                    if core.texture_pool.drain(core, false) > 0 {
+                        match (core.places).place(core, requirements.size, requirements.alignment) {
+                            Ok(found) => Some(found),
+                            Err(err) if err.is_out_of_device_memory() => None,
+                            Err(err) => return Err(err.into()),
+                        }
+                    } else {
+                        None
+                    }
+                }
                 Err(error) => return Err(error.into()),
             },
             false => None,
@@ -4141,7 +4181,7 @@ impl Made {
                 .push_next(&mut own);
             // SAFETY: the type, and each a spill takes, is one the image's requirements allow, and
             // the allocation its own.
-            let (memory, spilled) = unsafe {
+            let (memory, spilled) = match unsafe {
                 memory::allocate_spilling(
                     core,
                     MemoryClass::Private,
@@ -4149,7 +4189,24 @@ impl Made {
                     &allocate,
                     Some(Site::Texture),
                 )
-            }?;
+            } {
+                Ok(allocated) => allocated,
+                Err(error)
+                    if error.is_out_of_device_memory() && core.texture_pool.drain(core, false) > 0 =>
+                {
+                    // SAFETY: as above; retrying once after releasing idle pooled textures.
+                    unsafe {
+                        memory::allocate_spilling(
+                            core,
+                            MemoryClass::Private,
+                            bits,
+                            &allocate,
+                            Some(Site::Texture),
+                        )
+                    }?
+                }
+                Err(error) => return Err(error.into()),
+            };
             let spilled = match spilled {
                 true => requirements.size,
                 false => 0,
@@ -7608,6 +7665,7 @@ impl Device {
             bytes: made.bytes,
             sampled,
             sampled_is_attachment: sampled_is_attachment && made.format == plan.format,
+            pool_key: None,
             storage,
             home,
             attachment_reads: looped || shadowing.is_some(),

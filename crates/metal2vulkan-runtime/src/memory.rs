@@ -1142,6 +1142,13 @@ impl Pool {
         }
     }
 
+    /// Wakes the block-maker thread so it can arm its idle timer (for example when the first
+    /// retired texture enters [`crate::texture_pool::TexturePool`]).
+    pub(crate) fn poke(&self) {
+        let _state = self.lock();
+        self.changed.notify_all();
+    }
+
     /// For the device tests: the completion thread's rounds of retirements so far
     /// ([`retired`](Self::retired)).
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -1939,6 +1946,20 @@ pub(crate) fn run(core: Arc<Core>) {
                 drop(state);
                 // SAFETY: every chunk of the block is free, so no pending work reads it.
                 unsafe { free_loose(&core, block) };
+                state = pool.lock();
+                continue;
+            }
+            Some(Err(at)) => {
+                let due = Duration::from_nanos(at.saturating_sub(now));
+                wake = Some(wake.map_or(due, |wake| wake.min(due)));
+            }
+            None => {}
+        }
+        // Then a pooled Private 2D texture idle past its retention window.
+        match core.texture_pool.due(now) {
+            Some(Ok(tex)) => {
+                drop(state);
+                core.reaper.give(Job::Free(tex.into_free()));
                 state = pool.lock();
                 continue;
             }

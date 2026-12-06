@@ -1092,6 +1092,161 @@ mod on_device {
             );
         }
     }
+
+    #[test]
+    fn every_device_reuses_and_zeroes_pooled_private_2d_textures() {
+        use crate::tests::command::on_device::finished;
+        use crate::tests::devices_of_the_cfgs_kind;
+        use crate::{
+            BufferLayout, ClearColor, Device, DeviceOptions, IndexClass, LoadAction, MemoryClass,
+            PixelFormat, RenderPassDescriptor, StorageMode, StoreAction, TextureDescriptor,
+            TexturePlace, TextureType, TextureUsage,
+        };
+        use std::time::{Duration, Instant};
+
+        let instance = crate::tests::validation::instance(&[]);
+        let devices = devices_of_the_cfgs_kind(&instance);
+        assert!(!devices.is_empty(), "no device of this cfg's kind");
+
+        for (name, physical) in &devices {
+            let device = Device::new(
+                physical,
+                DeviceOptions {
+                    texture_pool_bytes: 64 << 20,
+                    ..DeviceOptions::default()
+                },
+            )
+            .expect("a device with texture pool enabled");
+            let counters = device.counters();
+            let first = IndexClass::Texture.range().start;
+            device
+                .grant_indices(IndexClass::Texture, first, 2)
+                .expect("a grant");
+            let queue = device.new_command_queue(4).expect("a queue");
+            let block = device
+                .take_block(MemoryClass::Shared, 1024)
+                .expect("a Shared block");
+            let src = device
+                .new_buffer(block.id, 0, 256, Some(0))
+                .expect("src buffer");
+            let dst = device
+                .new_buffer(block.id, 256, 256, Some(0))
+                .expect("dst buffer");
+            let src_ptr = src.contents().expect("mapped src Shared buffer").as_ptr();
+            let dst_ptr = dst.contents().expect("mapped dst Shared buffer").as_ptr();
+            // SAFETY: `src` and `dst` are live 256-byte Shared buffers; no GPU work touches them yet.
+            unsafe {
+                std::ptr::write_bytes(src_ptr, 0xAB, 256);
+                std::ptr::write_bytes(dst_ptr, 0x55, 256);
+            }
+
+            let mut d =
+                TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, 8, 8);
+            d.storage_mode = StorageMode::Private;
+            d.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
+            let layout = BufferLayout {
+                offset: 0,
+                bytes_per_row: 32,
+                bytes_per_image: 0,
+            };
+            let at = TexturePlace::default();
+
+            // 1. Create t1, fill with 0xAB, commit, wait, and drop so it retires into the pool.
+            let t1 = device.new_texture(&d, Some(first)).expect("t1");
+            let cb1 = queue.command_buffer().expect("cb1");
+            let mut blit = cb1.blit_command_encoder().expect("blit1");
+            blit.copy_from_buffer(&src, layout, [8, 8, 1], &t1, at)
+                .expect("upload t1");
+            blit.end_encoding();
+            cb1.commit().expect("commit cb1");
+            finished(name, &cb1);
+            drop(cb1);
+            drop(t1);
+
+            let wait_pooled = |dev: &Device| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while dev.core().texture_pool.len() == 0 && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert!(
+                    dev.core().texture_pool.len() >= 1,
+                    "{name}: retired Private 2D texture did not enter pool (gauges={:?})",
+                    counters.gauges()
+                );
+            };
+            wait_pooled(&device);
+
+            // 2. Reallocate identical descriptor -> hits pool with 0 new image/view creates, and
+            //    reading without writing returns all zeros (no 0xAB leak from t1).
+            let before = counters.metrics();
+            let t2 = device.new_texture(&d, Some(first)).expect("t2");
+            let after = counters.metrics();
+            assert_eq!(device.core().texture_pool.hits(), 1, "{name}: pool hit 1");
+            assert_eq!(
+                after.image_creates.count, before.image_creates.count,
+                "{name}: pooled reuse must skip vkCreateImage"
+            );
+            assert_eq!(
+                after.image_view_creates.count, before.image_view_creates.count,
+                "{name}: pooled reuse must skip vkCreateImageView"
+            );
+            let cb2 = queue.command_buffer().expect("cb2");
+            let mut blit = cb2.blit_command_encoder().expect("blit2");
+            blit.copy_from_texture_to_buffer(&t2, at, [8, 8, 1], &dst, layout)
+                .expect("readback t2");
+            blit.end_encoding();
+            cb2.commit().expect("commit cb2");
+            finished(name, &cb2);
+            drop(cb2);
+            // SAFETY: GPU work retired; `dst` is a live 256-byte Shared buffer.
+            let read_t2 = unsafe { std::slice::from_raw_parts(dst_ptr, 256) };
+            assert!(
+                read_t2.iter().all(|&b| b == 0),
+                "{name}: recycled texture must read zero before write (no cross-texture leak)"
+            );
+            drop(t2);
+            wait_pooled(&device);
+
+            // 3. Reuse again as LoadAction::Clear render target -> P3-3 skips homing cleanly.
+            let before = counters.metrics();
+            let t3 = device.new_texture(&d, Some(first)).expect("t3");
+            let after = counters.metrics();
+            assert_eq!(device.core().texture_pool.hits(), 2, "{name}: pool hit 2");
+            assert_eq!(after.image_creates.count, before.image_creates.count, "{name}");
+            assert_eq!(
+                after.image_view_creates.count, before.image_view_creates.count,
+                "{name}"
+            );
+            let mut pass = RenderPassDescriptor::default();
+            pass.color_attachments[0].texture = Some(t3.clone());
+            pass.color_attachments[0].load_action = LoadAction::Clear;
+            pass.color_attachments[0].store_action = StoreAction::Store;
+            pass.color_attachments[0].clear_color = ClearColor::new(0.0, 1.0, 0.0, 1.0);
+            let cb3 = queue.command_buffer().expect("cb3");
+            let render = cb3.render_command_encoder(&pass).expect("render3");
+            render.end_encoding();
+            let mut blit = cb3.blit_command_encoder().expect("blit3");
+            blit.copy_from_texture_to_buffer(&t3, at, [8, 8, 1], &dst, layout)
+                .expect("readback t3");
+            blit.end_encoding();
+            cb3.commit().expect("commit cb3");
+            finished(name, &cb3);
+            drop(cb3);
+            // SAFETY: GPU work retired; `dst` is a live 256-byte Shared buffer.
+            let read_t3 = unsafe { std::slice::from_raw_parts(dst_ptr, 256) };
+            let green: Vec<u8> = [0u8, 255, 0, 255].repeat(64);
+            assert_eq!(read_t3, green.as_slice(), "{name}: cleared recycled target");
+            drop(pass);
+            drop(t3);
+            wait_pooled(&device);
+
+            // 4. Device teardown drains pooled textures and returns all gauges to zero.
+            drop((dst, src, block, queue, device));
+            let gauges = counters.gauges();
+            assert_eq!(gauges.textures, 0, "{name}: textures gauge after teardown");
+            assert_eq!(gauges.blocks, 0, "{name}: blocks gauge after teardown");
+        }
+    }
 }
 
 /// The linear row rounding of a format of `texel` bytes over the minimum linear texture

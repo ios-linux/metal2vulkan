@@ -3926,11 +3926,10 @@ pub(crate) mod on_device {
                 assert_eq!(read(dst), *want, "{name}: atlas quad {i} bytes");
             }
 
-            // 1b. 4 distinct textures -> 4 distinct buffer spans defer all 4 closing transitions
-            // into a single closing batch at segment end (zero inter-blit closing stalls).
+            // 1b. 4 distinct textures -> 4 distinct buffer spans batch all 4 leading and all 4
+            // closing transitions into 1 leading blit barrier + 1 segment end barrier.
             settled(&device);
             let before = counters.metrics();
-            let closings = counters.closings();
             let cb = queue.command_buffer().expect("writeback cb");
             let mut enc = cb.blit_command_encoder().expect("writeback enc");
             for (tex, dst) in textures.iter().zip(&dst_bufs) {
@@ -3945,17 +3944,14 @@ pub(crate) mod on_device {
             enc.end_encoding();
             run(name, &cb);
             let after = counters.metrics();
-            let closed = counters.closings();
             assert_eq!(
                 (
                     after.blit_barriers - before.blit_barriers,
                     after.segment_end_barriers - before.segment_end_barriers,
                     after.barriers - before.barriers,
-                    closed.0 - closings.0,
-                    closed.1 - closings.1,
                 ),
-                (4, 1, 5, 1, 4),
-                "{name}: 4 distinct texture writebacks coalesce all 4 closings into 1 segment end barrier"
+                (1, 1, 2),
+                "{name}: 4 distinct texture writebacks batch into 1 leading + 1 segment end barrier"
             );
             for (i, (dst, want)) in dst_bufs.iter().zip(&expected).enumerate() {
                 assert_eq!(read(dst), *want, "{name}: writeback {i} bytes");

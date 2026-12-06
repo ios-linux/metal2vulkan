@@ -355,6 +355,8 @@ pub(crate) struct Core {
     pub(crate) claims: Mutex<HashMap<BlockId, Weak<Claim>>>,
     /// The blocks textures are placed in.
     pub(crate) places: Places,
+    /// Bounded reuse pool for retired `StorageMode::Private` 2D textures and default views.
+    pub(crate) texture_pool: crate::texture_pool::TexturePool,
     /// The zero source, once the block-maker thread made it ([`crate::fill::zeros`]).
     pub(crate) filler: OnceLock<Filler>,
     pub(crate) recorders: Recorders,
@@ -503,6 +505,11 @@ pub struct DeviceOptions {
     /// breach entry that holds no ceiling counts as kept under 0, the default, so on a device
     /// given 0 every memory breach refuses.
     pub stage_memory_ceiling: u64,
+    /// No Metal counterpart: maximum total bytes of retired `StorageMode::Private` 2D textures
+    /// (and their default image views) kept in the device's reuse pool. Entries are capped at
+    /// 16 MiB and 128 textures, age out after 2 seconds idle, and drain synchronously on device
+    /// memory pressure and device teardown. `0` (the default) disables texture pooling.
+    pub texture_pool_bytes: u64,
     /// For the device tests: what the block-maker thread does with the internals asked of it,
     /// from its first work on.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -947,6 +954,7 @@ impl Device {
             exports,
             claims: Mutex::new(HashMap::new()),
             places: Places::new(),
+            texture_pool: crate::texture_pool::TexturePool::new(options.texture_pool_bytes),
             filler: OnceLock::new(),
             recorders: Recorders::new(family),
             work,
@@ -1904,6 +1912,7 @@ impl Drop for Core {
         // it, which may give a texture block back to the pool), and then the pools of the queues
         // still alive.
         self.reaper.drain(self);
+        self.texture_pool.drain(self, true);
         // SAFETY: the caches are the device's, and no creation runs: every handle is gone.
         unsafe { self.caches.close(&self.device, &self.counters) };
         // The store's removal thread, the one thread no stop ends, is waited for here, so every
