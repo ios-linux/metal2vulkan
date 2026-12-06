@@ -18,6 +18,7 @@ use crate::device::{lock, Core};
 use crate::memory::Loose;
 use crate::submit::Held;
 use crate::texture::{Backing, Image};
+use crate::texture_pool::PooledTexture;
 use crate::times::host_time;
 use ash::vk;
 use std::collections::VecDeque;
@@ -67,6 +68,16 @@ pub(crate) enum Free {
     /// own with the blocks gauge; a drawable's views alone, its image being the consumer's
     /// swapchain's. The textures gauge falls with it.
     Texture {
+        views: [Option<vk::ImageView>; 2],
+        image: vk::Image,
+        backing: Backing,
+    },
+    /// A dropped eligible Private 2D texture retired past its GPU wait: the textures gauge falls
+    /// and the handles enter [`crate::texture_pool::TexturePool`] (or are destroyed if rejected).
+    RecyclableTexture(Box<PooledTexture>),
+    /// A texture evicted or drained from [`crate::texture_pool::TexturePool`]: destroys its views,
+    /// image, and backing without adjusting `Gauge::Textures` (which already fell on retirement).
+    PooledTexture {
         views: [Option<vk::ImageView>; 2],
         image: vk::Image,
         backing: Backing,
@@ -240,6 +251,32 @@ pub(crate) fn free(core: &Core, object: Free) {
                 free_backing(core, backing);
             }
             core.counters.fall(Gauge::Textures);
+        }
+        Free::RecyclableTexture(entry) => {
+            core.counters.fall(Gauge::Textures);
+            let (became_nonempty, evicted) = core.texture_pool.put(*entry);
+            if became_nonempty {
+                core.pool.poke();
+            }
+            for dead in evicted {
+                free(core, dead.into_free());
+            }
+        }
+        Free::PooledTexture {
+            views,
+            image,
+            backing,
+        } => {
+            // SAFETY: retired before entering the pool; no pending work or descriptor names it.
+            unsafe {
+                for view in views.into_iter().flatten() {
+                    device.destroy_image_view(view, None);
+                }
+                if !matches!(backing, Backing::Drawable) {
+                    device.destroy_image(image, None);
+                }
+                free_backing(core, backing);
+            }
         }
         Free::Views(views) => {
             // SAFETY: no pending work uses them: every command buffer that used the view held it
