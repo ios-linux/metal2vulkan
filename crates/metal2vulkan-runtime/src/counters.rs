@@ -363,10 +363,14 @@ pub(crate) enum Metric {
     StencilBitDraws,
     /// [`Metrics::rendering_interrupts`].
     RenderingInterrupts,
+    /// [`Metrics::intra_cb_render_passes`].
+    IntraCbRenderPasses,
+    /// [`Metrics::disjoint_intra_cb_render_passes`].
+    DisjointIntraCbRenderPasses,
 }
 
 /// The number of [`Metric`]s.
-const METRICS: usize = Metric::RenderingInterrupts as usize + 1;
+const METRICS: usize = Metric::DisjointIntraCbRenderPasses as usize + 1;
 
 /// Every [`Metric`], in its order: each at its own index.
 const METRIC_ORDER: [Metric; METRICS] = [
@@ -446,6 +450,8 @@ const METRIC_ORDER: [Metric; METRICS] = [
     Metric::HeapMoves,
     Metric::StencilBitDraws,
     Metric::RenderingInterrupts,
+    Metric::IntraCbRenderPasses,
+    Metric::DisjointIntraCbRenderPasses,
 ];
 
 // Each metric of the order is at its own index.
@@ -942,6 +948,8 @@ struct Atomics {
     heap_moves: AtomicU64,
     stencil_bit_draws: AtomicU64,
     rendering_interrupts: AtomicU64,
+    intra_cb_render_passes: AtomicU64,
+    disjoint_intra_cb_render_passes: AtomicU64,
     /// Each [`Part`]'s calls, at its index: their count, bytes, total and longest nanoseconds,
     /// and those over each of [`OVER_NANOS`].
     parts: [[AtomicU64; 7]; PARTS],
@@ -1156,6 +1164,8 @@ impl Counters {
             Metric::HeapMoves => &a.heap_moves,
             Metric::StencilBitDraws => &a.stencil_bit_draws,
             Metric::RenderingInterrupts => &a.rendering_interrupts,
+            Metric::IntraCbRenderPasses => &a.intra_cb_render_passes,
+            Metric::DisjointIntraCbRenderPasses => &a.disjoint_intra_cb_render_passes,
         }
     }
 
@@ -2307,6 +2317,8 @@ impl Counters {
             heap_moves: a.heap_moves.load(Relaxed),
             stencil_bit_draws: a.stencil_bit_draws.load(Relaxed),
             rendering_interrupts: a.rendering_interrupts.load(Relaxed),
+            intra_cb_render_passes: a.intra_cb_render_passes.load(Relaxed),
+            disjoint_intra_cb_render_passes: a.disjoint_intra_cb_render_passes.load(Relaxed),
             takes: part(Part::Take),
             take_lock_waits: part(Part::TakeLock),
             take_makes: part(Part::TakeMake),
@@ -3553,6 +3565,12 @@ pub struct Metrics {
     /// moves of attachments to the feedback layout or of heap textures, and an execution's count
     /// kernel. No Metal counterpart: a Metal render encoder is one pass.
     pub rendering_interrupts: u64,
+    /// Render passes that began inside a command buffer with prior recorded commands (`!opens`).
+    pub intra_cb_render_passes: u64,
+    /// Of [`intra_cb_render_passes`](Self::intra_cb_render_passes), those immediately following a
+    /// clean render pass (no shader/unbound writes or visibility queries) whose attachments and
+    /// sampled textures did not overlap the preceding render pass's written attachments.
+    pub disjoint_intra_cb_render_passes: u64,
     /// Takes from the pool on the consumer's threads, each whole: a block of
     /// [`Device::take_block`](crate::Device::take_block) and a texture block, carved from a free
     /// range or from an allocation the take made ([`take_makes`](Self::take_makes)); their bytes

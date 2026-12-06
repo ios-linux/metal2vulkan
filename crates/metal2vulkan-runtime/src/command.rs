@@ -241,6 +241,26 @@ enum ClosingKind {
     Pass,
 }
 
+/// Zero-allocation intra-segment probe tracking whether consecutive render passes touch disjoint
+/// attachments and sampled textures (`Metrics::intra_cb_render_passes`,
+/// `Metrics::disjoint_intra_cb_render_passes`).
+#[derive(Default)]
+pub(crate) struct PassProbe {
+    pub(crate) prev_clean_render: bool,
+    pub(crate) prev_written_tex: Vec<u32>,
+    pub(crate) curr_intra_cb: bool,
+    pub(crate) curr_overlapped: bool,
+}
+
+impl PassProbe {
+    pub(crate) fn reset_chain(&mut self) {
+        self.prev_clean_render = false;
+        self.prev_written_tex.clear();
+        self.curr_intra_cb = false;
+        self.curr_overlapped = false;
+    }
+}
+
 /// What a command buffer records until its commit; an open encoder holds it.
 pub(crate) struct Building {
     pub(crate) device: Device,
@@ -285,6 +305,8 @@ pub(crate) struct Building {
     /// Scratch image barriers reused across render pass start and end barriers so passes do not
     /// allocate a new barrier `Vec` on every pass.
     pass_barriers: Vec<vk::ImageMemoryBarrier2<'static>>,
+    /// Intra-segment consecutive render-pass disjointness probe.
+    pub(crate) pass_probe: PassProbe,
     /// The compute pipeline bound in the current segment's command buffer; set 1 is bound at the
     /// compute bind point with the first ([`bind_compute`](Self::bind_compute)).
     bound: Option<vk::Pipeline>,
@@ -589,6 +611,7 @@ impl CommandBuffer {
                         closing_back: Vec::new(),
                         lead_images: Vec::new(),
                         pass_barriers: Vec::new(),
+                        pass_probe: PassProbe::default(),
                         bound: None,
                         views: crate::bound::Held::default(),
                         drawn: None,
@@ -1441,6 +1464,7 @@ impl Building {
         self.owed = None;
         self.owed_all = false;
         self.args_unordered = false;
+        self.pass_probe.reset_chain();
         self.hazards().clear();
         Ok(command)
     }
@@ -1501,6 +1525,9 @@ impl Building {
         bare: bool,
         cause: Metric,
     ) {
+        if !matches!(cause, Metric::PassStartBarriers) {
+            self.pass_probe.reset_chain();
+        }
         let mut joined_closing = false;
         let mut use_lead_images = false;
         let mut use_closing_back = false;
