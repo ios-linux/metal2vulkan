@@ -1948,6 +1948,7 @@ impl Device {
         let (mut named, mut first, mut home) = (named, first, home);
         // A texture the runtime places reads zero until written ([`Zero`]): not one in a heap's
         // memory or over a buffer's bytes.
+        let plain = matches!(source, Source::Plain);
         let placed = matches!(source, Source::Plain | Source::Managed(..));
         // Over a dma-buf's import in place, the import's buffer and the image's offset in it.
         let mut acquired = None;
@@ -2043,7 +2044,7 @@ impl Device {
                 (bind, Some(under))
             }
         };
-        let pool_key = (matches!(source, Source::Plain) && core.texture_pool.enabled())
+        let pool_key = (plain && core.texture_pool.enabled())
             .then(|| TexturePoolKey::of(&d, usage))
             .flatten();
         // SAFETY: the device is live, and `plan` was checked against its image format query; a
