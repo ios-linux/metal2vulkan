@@ -3247,7 +3247,7 @@ pub(crate) mod on_device {
                     after.synchronizations - metrics.synchronizations,
                     counters.host_reaches() - reaches,
                 ),
-                (1, if copied { 4 } else { 3 }, 0, 1, 1),
+                (1, if copied { 2 } else { 1 }, 0, 1, 1),
                 "{name}: submissions, barriers, bytes copied, synchronizations, host reaches \
                  (device copy: {copied})"
             );
