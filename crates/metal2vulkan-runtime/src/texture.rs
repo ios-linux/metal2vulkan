@@ -1209,6 +1209,7 @@ impl Drop for Image {
                         self.bytes,
                         [self.sampled, self.storage],
                         self.sampled_is_attachment,
+                        self.feedback_hint.load(Ordering::Relaxed),
                     )))
                 }
                 _ => Free::Texture {
@@ -1950,7 +1951,6 @@ impl Device {
         let (mut named, mut first, mut home) = (named, first, home);
         // A texture the runtime places reads zero until written ([`Zero`]): not one in a heap's
         // memory or over a buffer's bytes.
-        let plain = matches!(source, Source::Plain);
         let placed = matches!(source, Source::Plain | Source::Managed(..));
         // Over a dma-buf's import in place, the import's buffer and the image's offset in it.
         let mut acquired = None;
@@ -2046,15 +2046,19 @@ impl Device {
                 (bind, Some(under))
             }
         };
-        let pool_key = (plain && core.texture_pool.enabled())
+        let pool_key = (placed && core.texture_pool.enabled())
             .then(|| TexturePoolKey::of(&d, usage))
             .flatten();
         // SAFETY: the device is live, and `plan` was checked against its image format query; a
         // heap's or a buffer's block is the device's, and the texture holds it.
-        let mut made = match pool_key.and_then(|key| core.texture_pool.take(key)) {
-            Some(recycled) => Ok(recycled.into_objects()),
-            None => unsafe { make(core, &d, &shape, &plan, bind) },
-        };
+        let (mut made, recycled_feedback_hint) =
+            match pool_key.and_then(|key| core.texture_pool.take(key)) {
+                Some(recycled) => {
+                    let hint = recycled.feedback_hint;
+                    (Ok(recycled.into_objects()), hint)
+                }
+                None => (unsafe { make(core, &d, &shape, &plan, bind) }, false),
+            };
         // Where the linear image with the feedback usage does not lie as the texture's bytes do,
         // the one without it may: a draw then reads it through its shadow (`Plan::linear_loop`).
         if matches!(made, Err(Unmade::Unfit(_))) && plan.linear_loop {
@@ -2170,7 +2174,7 @@ impl Device {
             foreign,
             // Unmoved, it owes the uploads no move (`crate::alias`).
             homed: AtomicBool::new(unmoved),
-            feedback_hint: AtomicBool::new(false),
+            feedback_hint: AtomicBool::new(recycled_feedback_hint),
             released: Mutex::new(None),
             zero,
             drawable: None,

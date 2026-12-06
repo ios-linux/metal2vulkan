@@ -1,14 +1,15 @@
-//! Bounded reuse pool for retired `StorageMode::Private` 2D `VkImage`s and their default
-//! `VkImageView`s.
+//! Bounded reuse pool for retired plain/managed 2D `VkImage`s (`Private`, `Shared`, `Managed`)
+//! and their default `VkImageView`s.
 //!
-//! Only plain, single-sample, non-array 2D Private textures backed by device-local runtime memory
+//! Only plain/managed, single-sample, non-array 2D textures backed by runtime memory
 //! ([`Backing::Placed`] or non-spilled [`Backing::Own`]) enter the pool (any independent shadow
 //! image owned by `Image::shadowing` retires via `Free::Shadow`), and only in
 //! [`crate::reaper::free`] once every command buffer and upload that named them has retired and
 //! set 1 has been vacated.
 //! Reused handles always receive a fresh `Arc<Image>` with `homed = false`, `first = UNDEFINED`,
 //! and `zero = Some(...)`, so read-before-write textures stay zero-initialized while full-extent
-//! `LoadAction::Clear` / `DontCare` render targets still skip homing.
+//! `LoadAction::Clear` / `DontCare` render targets still skip homing. Sticky `feedback_hint` is
+//! carried through the pool so recycled feedback render targets avoid repeat rendering interrupts.
 
 use crate::device::{lock, Core};
 use crate::reaper::Free;
@@ -22,12 +23,12 @@ use std::sync::Mutex;
 pub(crate) const MAX_ENTRY_BYTES: u64 = 16 << 20;
 
 /// Maximum number of idle textures kept in the pool at once.
-const MAX_ENTRIES: usize = 128;
+const MAX_ENTRIES: usize = 256;
 
 /// Idle age before a pooled texture is evicted back to its texture block (2 seconds).
 const IDLE_AGE_NANOS: u64 = 2_000_000_000;
 
-/// Exact lookup key for a pooled Private 2D texture and its default sampled/storage views.
+/// Exact lookup key for a pooled 2D texture and its default sampled/storage views.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct TexturePoolKey {
     pub(crate) pixel_format: PixelFormat,
@@ -39,10 +40,13 @@ pub(crate) struct TexturePoolKey {
 }
 
 impl TexturePoolKey {
-    /// Returns a key when `d` is eligible for Private 2D texture pooling.
+    /// Returns a key when `d` is eligible for 2D texture pooling (`Private`, `Shared`, or
+    /// `Managed` — all three use identical `Bind::Pooled` `VkImage`s and views).
     pub(crate) fn of(d: &TextureDescriptor, usage: TextureUsage) -> Option<Self> {
-        if d.storage_mode != StorageMode::Private
-            || d.texture_type != TextureType::Type2D
+        if !matches!(
+            d.storage_mode,
+            StorageMode::Private | StorageMode::Shared | StorageMode::Managed
+        ) || d.texture_type != TextureType::Type2D
             || d.depth != 1
             || d.array_length != 1
             || d.sample_count != 1
@@ -68,6 +72,7 @@ pub(crate) struct PooledTexture {
     pub(crate) bytes: u64,
     pub(crate) views: [Option<vk::ImageView>; 2],
     pub(crate) sampled_is_attachment: bool,
+    pub(crate) feedback_hint: bool,
     parked_at: u64,
 }
 
@@ -80,6 +85,7 @@ impl PooledTexture {
         bytes: u64,
         views: [Option<vk::ImageView>; 2],
         sampled_is_attachment: bool,
+        feedback_hint: bool,
     ) -> Self {
         Self {
             key,
@@ -88,6 +94,7 @@ impl PooledTexture {
             bytes,
             views,
             sampled_is_attachment,
+            feedback_hint,
             parked_at: 0,
         }
     }
@@ -348,6 +355,7 @@ mod tests {
             bytes,
             [Some(vk::ImageView::from_raw(id + 1000)), None],
             true,
+            true,
         )
     }
 
@@ -367,9 +375,10 @@ mod tests {
         assert!(!woke3 && ev3.len() == 1);
         assert_eq!(ev3[0].image.as_raw(), 1);
 
-        // LIFO take for k1 gets id=2; second take is None.
+        // LIFO take for k1 gets id=2 and preserves feedback_hint; second take is None.
         let hit = pool.take(k1).expect("hit");
         assert_eq!(hit.image.as_raw(), 2);
+        assert!(hit.feedback_hint);
         assert!(pool.take(k1).is_none());
 
         // Due check respects 2s idle age for remaining entry id=3 (parked_at=300).
@@ -388,9 +397,18 @@ mod tests {
         assert!(!woke && ev.len() == 1 && ev[0].image.as_raw() == 7);
         assert!(disabled.take(k).is_none());
 
+        // Shared and Managed share the exact same Bind::Pooled key as Private.
         let mut shared = TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, 8, 8);
         shared.storage_mode = StorageMode::Shared;
-        assert!(TexturePoolKey::of(&shared, TextureUsage::SHADER_READ).is_none());
+        assert_eq!(TexturePoolKey::of(&shared, TextureUsage::SHADER_READ), Some(k));
+
+        let mut managed = TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, 8, 8);
+        managed.storage_mode = StorageMode::Managed;
+        assert_eq!(TexturePoolKey::of(&managed, TextureUsage::SHADER_READ), Some(k));
+
+        let mut memoryless = TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, 8, 8);
+        memoryless.storage_mode = StorageMode::Memoryless;
+        assert!(TexturePoolKey::of(&memoryless, TextureUsage::SHADER_READ).is_none());
 
         let mut array = TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, 8, 8);
         array.storage_mode = StorageMode::Private;

@@ -1249,6 +1249,36 @@ mod on_device {
             drop(t3);
             wait_pooled(&device);
 
+            // 3b. P6-1: StorageMode::Shared 2D texture reuses the pooled VkImage + views with
+            //     zero vkCreateImage/vkCreateImageView calls and still reads zero before write.
+            let mut d_shared = d;
+            d_shared.storage_mode = StorageMode::Shared;
+            let before = counters.metrics();
+            let t4 = device.new_texture(&d_shared, Some(first)).expect("t4");
+            let after = counters.metrics();
+            assert_eq!(device.core().texture_pool.hits(), 3, "{name}: Shared pool hit 3");
+            assert_eq!(after.image_creates.count, before.image_creates.count, "{name}");
+            assert_eq!(
+                after.image_view_creates.count, before.image_view_creates.count,
+                "{name}: Shared reuse must skip vkCreateImageView"
+            );
+            let cb4 = queue.command_buffer().expect("cb4");
+            let mut blit = cb4.blit_command_encoder().expect("blit4");
+            blit.copy_from_texture_to_buffer(&t4, at, [8, 8, 1], &dst, layout)
+                .expect("readback t4");
+            blit.end_encoding();
+            cb4.commit().expect("commit cb4");
+            finished(name, &cb4);
+            drop(cb4);
+            // SAFETY: GPU work retired; `dst` is a live 256-byte Shared buffer.
+            let read_t4 = unsafe { std::slice::from_raw_parts(dst_ptr, 256) };
+            assert!(
+                read_t4.iter().all(|&b| b == 0),
+                "{name}: recycled Shared texture must read zero before write"
+            );
+            drop(t4);
+            wait_pooled(&device);
+
             // 4. Device teardown drains pooled textures and returns all gauges to zero.
             drop((dst, src, block, queue, device));
             let gauges = counters.gauges();
