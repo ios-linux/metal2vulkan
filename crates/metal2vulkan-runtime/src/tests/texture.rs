@@ -1236,6 +1236,7 @@ mod on_device {
             let read_t3 = unsafe { std::slice::from_raw_parts(dst_ptr, 256) };
             let green: Vec<u8> = [0u8, 255, 0, 255].repeat(64);
             assert_eq!(read_t3, green.as_slice(), "{name}: cleared recycled target");
+            drop(pass);
             drop(t3);
             wait_pooled(&device);
 
