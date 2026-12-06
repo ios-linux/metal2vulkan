@@ -1023,7 +1023,7 @@ impl CommandBuffer {
         let mut scratch = building.take_render_scratch();
         let colors = std::mem::take(&mut scratch.colors);
         match begin(&mut building, &core, descriptor, colors) {
-            Ok((pass, command, visibility)) => {
+            Ok((pass, command, visibility, pre_moved)) => {
                 let [width, height] = pass.area;
                 let raster = Raster {
                     positions: pass.positions.is_some(),
@@ -1094,7 +1094,7 @@ impl CommandBuffer {
                     drew: false,
                     pass_drew: false,
                     owed: false,
-                    moved: Vec::new(),
+                    moved: pre_moved,
                     shadowed: Vec::new(),
                     shadow_slots: Vec::new(),
                     facts,
@@ -1123,8 +1123,125 @@ fn begin(
     core: &Arc<Core>,
     descriptor: &RenderPassDescriptor,
     colors: Vec<Option<Target>>,
-) -> Result<(Pass, vk::CommandBuffer, Option<Visibility>), Error> {
-    let pass = Pass::check(core, descriptor, colors)?;
+) -> Result<(Pass, vk::CommandBuffer, Option<Visibility>, Vec<Moved>), Error> {
+    let mut pass = Pass::check(core, descriptor, colors)?;
+    // P3-1: Single-mip, single-layer 2D non-storage color render targets previously moved into the
+    // feedback layout (`Image.feedback_hint`) begin directly in `ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT`
+    // so the first feedback draw in subsequent passes needs no mid-pass `vkCmdEndRendering`.
+    let mut pre_moved = Vec::new();
+    if core.attachment_reads && core.feedback_loop {
+        let looped = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
+        let eligible: Vec<u32> = pass
+            .colors
+            .iter()
+            .flatten()
+            .filter_map(|t| {
+                let hazard = t.texture.hazard_id();
+                let eligible = t.stand_in.is_none()
+                    && t.texture.looped()
+                    && t.texture.attachment_reads()
+                    && t.texture.feedback_hint()
+                    && !t.texture.has_storage()
+                    && t.texture.is_single_2d()
+                    && t.attachment.home != looped
+                    && pass
+                        .targets()
+                        .filter(|other| other.texture.hazard_id() == hazard)
+                        .count()
+                        == 1
+                    && (!pass.resolving
+                        || !pass
+                            .resolves()
+                            .any(|r| r.texture.hazard_id() == hazard));
+                eligible.then_some(hazard)
+            })
+            .collect();
+        for t in pass.colors.iter_mut().flatten() {
+            let hazard = t.texture.hazard_id();
+            if eligible.contains(&hazard) {
+                t.layout = looped;
+                pre_moved.push(Moved {
+                    hazard,
+                    image: t.attachment.image,
+                    whole: t.texture.whole(),
+                    home: t.attachment.home,
+                });
+            }
+        }
+    }
+    // P3-3: Newly created single-mip/single-layer 2D textures whose very first use in segment 0 is
+    // a full-extent `CLEAR` or `DONT_CARE` pass covering all aspects transition directly from
+    // `UNDEFINED` here, letting `WorkState::close` skip their eager `Upload::home` clear.
+    let mut elided_zero: Vec<usize> = Vec::new();
+    if building.is_first_segment() && pass.layers == 1 {
+        let overwrites = |load: vk::AttachmentLoadOp| {
+            matches!(load, vk::AttachmentLoadOp::CLEAR | vk::AttachmentLoadOp::DONT_CARE)
+        };
+        let mut try_elide = |t: &Target, expected_aspects: vk::ImageAspectFlags| {
+            if t.stand_in.is_some()
+                || !t.texture.has_zero()
+                || t.texture.is_homed()
+                || !t.texture.is_single_2d()
+                || t.texture.image_aspects() != expected_aspects
+                || pass.area != t.attachment.extent
+                || pass.reach != t.attachment.extent
+            {
+                return;
+            }
+            let Some(image) = t.texture.image_arc() else {
+                return;
+            };
+            if building.keeps_image(image) {
+                return;
+            }
+            let key = Arc::as_ptr(image) as usize;
+            let unique_target = pass
+                .targets()
+                .filter(|other| {
+                    other
+                        .texture
+                        .image_arc()
+                        .is_some_and(|held| Arc::as_ptr(held) as usize == key)
+                })
+                .count()
+                == 1;
+            let unique_resolve = !pass.resolving
+                || !pass.resolves().any(|r| {
+                    r.texture
+                        .image_arc()
+                        .is_some_and(|held| Arc::as_ptr(held) as usize == key)
+                });
+            if unique_target && unique_resolve && !elided_zero.contains(&key) {
+                elided_zero.push(key);
+                building.record_first_overwrite(Arc::clone(image));
+            }
+        };
+        for t in pass.colors.iter().flatten() {
+            if overwrites(t.load_op()) {
+                try_elide(t, vk::ImageAspectFlags::COLOR);
+            }
+        }
+        match (&pass.depth, &pass.stencil) {
+            (Some(d), Some(s))
+                if d.texture
+                    .image_arc()
+                    .zip(s.texture.image_arc())
+                    .is_some_and(|(di, si)| Arc::ptr_eq(di, si)) =>
+            {
+                if overwrites(d.load_op()) && overwrites(s.load_op()) {
+                    try_elide(d, vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL);
+                }
+            }
+            (depth, stencil) => {
+                if let Some(d) = depth.as_ref().filter(|d| overwrites(d.load_op())) {
+                    try_elide(d, vk::ImageAspectFlags::DEPTH);
+                }
+                if let Some(s) = stencil.as_ref().filter(|s| overwrites(s.load_op())) {
+                    try_elide(s, vk::ImageAspectFlags::STENCIL);
+                }
+            }
+        }
+    }
     // The attachments, and where the pass resolves the resolve textures, which the pass writes:
     // a pass that resolves nothing walks no resolve.
     let resolves = || {
@@ -1195,11 +1312,22 @@ fn begin(
     building.overs_after(overs(), false);
     building.count(Metric::Passes);
     let mut away = building.take_pass_barriers();
-    away.extend(
-        (pass.targets())
-            .filter(|t| t.moves())
-            .map(|t| t.barrier(t.attachment.home, t.layout)),
-    );
+    for t in pass.targets() {
+        let elided = t
+            .texture
+            .image_arc()
+            .is_some_and(|image| elided_zero.contains(&(Arc::as_ptr(image) as usize)));
+        if elided {
+            away.push(layout_barrier(
+                t.attachment.image,
+                t.texture.whole(),
+                vk::ImageLayout::UNDEFINED,
+                t.layout,
+            ));
+        } else if t.moves() {
+            away.push(t.barrier(t.attachment.home, t.layout));
+        }
+    }
     if pass.resolving {
         away.extend(
             (pass.resolves())
@@ -1263,7 +1391,7 @@ fn begin(
     if let Some(id) = first_discard {
         building.cancel_first_discard_lean(id);
     }
-    Ok((pass, command, visibility))
+    Ok((pass, command, visibility, pre_moved))
 }
 
 impl RenderCommandEncoder {
@@ -2293,6 +2421,7 @@ impl RenderCommandEncoder {
         for t in self.pass.colors.iter_mut().flatten() {
             if (moves.iter()).any(|m| m.moved.hazard == t.texture.hazard_id()) {
                 t.layout = looped;
+                t.texture.mark_feedback_hint();
             }
         }
         // A read declaration that covers an attachment now held out of its home layout.
