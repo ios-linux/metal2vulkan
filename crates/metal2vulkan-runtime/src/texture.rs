@@ -3719,6 +3719,13 @@ fn whole(aspects: vk::ImageAspectFlags) -> vk::ImageSubresourceRange {
     }
 }
 
+fn is_identity_component_mapping(components: vk::ComponentMapping) -> bool {
+    components.r == vk::ComponentSwizzle::IDENTITY
+        && components.g == vk::ComponentSwizzle::IDENTITY
+        && components.b == vk::ComponentSwizzle::IDENTITY
+        && components.a == vk::ComponentSwizzle::IDENTITY
+}
+
 /// The image, its memory and the memory's bytes, its views (the sampled view and the storage
 /// view), and whether the sampled view can be reused directly as a render-pass attachment view.
 type Objects = (
@@ -4218,7 +4225,7 @@ impl Made {
             Some((components, aspect))
                 if sampled.is_some()
                     && single_2d
-                    && components == vk::ComponentMapping::default()
+                    && is_identity_component_mapping(components)
                     && aspect == plan.aspects
                     && effective_usage.intersects(renders)
         );
@@ -5262,7 +5269,7 @@ impl Texture {
                     && shape.view_type == vk::ImageViewType::TYPE_2D
                     && level_count == 1
                     && shape.layers == 1
-                    && components == vk::ComponentMapping::default()
+                    && is_identity_component_mapping(components)
                     && aspect == image.aspects
                     && image.usage.intersects(renders)
         );
