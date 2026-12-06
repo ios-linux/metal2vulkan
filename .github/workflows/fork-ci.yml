@@ -112,4 +112,5 @@ jobs:
           if grep -q '^experimental-gpu-tests[[:space:]]*=' crates/metal2vulkan-runtime/Cargo.toml; then
             extra_cargo_args+=(--features experimental-gpu-tests)
           fi
-          cargo test -p metal2vulkan-runtime --lib "${extra_cargo_args[@]}" -- --exact "${tests[@]}" --nocapture
+          cargo test -p metal2vulkan-runtime --lib "${extra_cargo_args[@]}" -- \
+            --exact --test-threads=1 --nocapture "${tests[@]}"
