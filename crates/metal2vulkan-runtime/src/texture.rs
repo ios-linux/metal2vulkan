@@ -1113,7 +1113,10 @@ impl Image {
     /// aliasing); `transfer` for any other image.
     pub(crate) fn copy_layout(&self, transfer: vk::ImageLayout) -> vk::ImageLayout {
         let in_place = matches!(self._under, Some(Under::Buffer { .. })) || self.foreign.is_some();
-        match in_place || self.surface() {
+        match in_place
+            || self.surface()
+            || (self.core.prefer_general_layout && self.home == vk::ImageLayout::GENERAL)
+        {
             true => self.home,
             false => transfer,
         }
@@ -3585,11 +3588,15 @@ fn form(core: &Core, d: &TextureDescriptor, usage: TextureUsage) -> Result<Plan,
             false => vk::ImageUsageFlags::COLOR_ATTACHMENT,
         };
     }
-    let home = match (storage, read, render) {
-        (true, _, _) => vk::ImageLayout::GENERAL,
-        (false, true, _) => vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-        (false, false, true) => vk::ImageLayout::ATTACHMENT_OPTIMAL,
-        (false, false, false) => vk::ImageLayout::GENERAL,
+    let home = if core.prefer_general_layout {
+        vk::ImageLayout::GENERAL
+    } else {
+        match (storage, read, render) {
+            (true, _, _) => vk::ImageLayout::GENERAL,
+            (false, true, _) => vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            (false, false, true) => vk::ImageLayout::ATTACHMENT_OPTIMAL,
+            (false, false, false) => vk::ImageLayout::GENERAL,
+        }
     };
     let samples = vk::SampleCountFlags::from_raw(d.sample_count);
     // A sampled view selects one aspect: depth where the format has it, else stencil.
@@ -4671,6 +4678,9 @@ impl TextureInner {
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
             vk::AccessFlags2::TRANSFER_WRITE,
         );
+        if away.old_layout == away.new_layout {
+            return away;
+        }
         match self.writes_whole(placed, aspect) {
             true => away.old_layout(vk::ImageLayout::UNDEFINED),
             false => away,

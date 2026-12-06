@@ -205,6 +205,16 @@ fn is_aliased_tex(texture: &Texture) -> bool {
         || texture.copied_over().is_some()
 }
 
+/// True when `texture` is an exported surface plane with no heap/in-place/copied-over aliasing:
+/// it still aliases its surface's buffer (`all_buf_ids` / `aliased_tex_ids`), but disjoint
+/// sub-rect copies on the same plane can batch safely via `boxes_overlap`.
+fn is_pure_surface_tex(texture: &Texture) -> bool {
+    texture.object().image_of().is_some_and(|image| image.surface())
+        && texture.object().placement().is_none()
+        && texture.in_place().is_none()
+        && texture.copied_over().is_none()
+}
+
 fn copy_byte_span(vk_buffer: vk::Buffer, base: u64, len: u64, copy: &BufferCopy) -> (vk::Buffer, u64, u64) {
     let bw = u64::from(copy.unit.block[0]).max(1);
     let bh = u64::from(copy.unit.block[1]).max(1);
@@ -309,12 +319,14 @@ impl BlitBatch {
             if self.all_buf_ids.contains(&tid) {
                 return true;
             }
-            if write {
-                if self.tracked_reads.contains(&tid) || self.tracked_writes.contains(&tid) {
+            if !is_pure_surface_tex(texture) {
+                if write {
+                    if self.tracked_reads.contains(&tid) || self.tracked_writes.contains(&tid) {
+                        return true;
+                    }
+                } else if self.tracked_writes.contains(&tid) {
                     return true;
                 }
-            } else if self.tracked_writes.contains(&tid) {
-                return true;
             }
         }
         let image = texture.image();
@@ -383,8 +395,12 @@ impl BlitBatch {
             }
             return;
         }
-        self.away.push(away);
-        self.back.push(back);
+        if away.old_layout != away.new_layout {
+            self.away.push(away);
+        }
+        if back.old_layout != back.new_layout {
+            self.back.push(back);
+        }
         self.subresources.push(SubresourceUse {
             image,
             level: placed.level,

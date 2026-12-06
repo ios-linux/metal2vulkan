@@ -273,6 +273,10 @@ pub(crate) struct Core {
     /// every render pipeline takes its colour flag, and a draw reads an attachment of its pass
     /// with the image in the feedback layout.
     pub(crate) feedback_loop: bool,
+    /// When `true`, optimal textures keep `VK_IMAGE_LAYOUT_GENERAL` as their home and transfer
+    /// layout (`DeviceOptions::prefer_general_layout`), eliminating layout-only barriers on CPU
+    /// Vulkan drivers such as Lavapipe.
+    pub(crate) prefer_general_layout: bool,
     /// `VK_EXT_device_fault`'s command, where device creation enabled it (where the device lists
     /// it): a lost device's fault report, read once, at its first loss (`crate::fault`).
     pub(crate) fault: Option<ash::ext::device_fault::Device>,
@@ -514,6 +518,12 @@ pub struct DeviceOptions {
     /// 16 MiB and 128 textures, age out after 2 seconds idle, and drain synchronously on device
     /// memory pressure and device teardown. `0` (the default) disables texture pooling.
     pub texture_pool_bytes: u64,
+    /// No Metal counterpart: when `true`, optimal textures use `VK_IMAGE_LAYOUT_GENERAL` as their
+    /// home and transfer layout instead of transitioning between `SHADER_READ_ONLY_OPTIMAL`,
+    /// `ATTACHMENT_OPTIMAL`, and `TRANSFER_*_OPTIMAL`. Intended for CPU Vulkan drivers such as
+    /// Mesa Lavapipe whose `vkCmdPipelineBarrier2` flushes and drains worker threads on every call
+    /// while ignoring image layouts. Defaults to `false`.
+    pub prefer_general_layout: bool,
     /// For the device tests: what the block-maker thread does with the internals asked of it,
     /// from its first work on.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -925,6 +935,7 @@ impl Device {
             ticks,
             calibrated,
             feedback_loop: capabilities.feedback_loop,
+            prefer_general_layout: options.prefer_general_layout,
             fault,
             indirect,
             attachment_reads: capabilities.attachment_reads,
