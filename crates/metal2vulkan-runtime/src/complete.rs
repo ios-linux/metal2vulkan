@@ -43,6 +43,10 @@ use std::time::{Duration, Instant};
 
 /// How long [`Done::wait`] waits on the GPU at a time before it checks for a loss.
 const LOSS_POLL: Duration = Duration::from_millis(100);
+/// Bounded poll period for single-semaphore GPU waits on CPU Vulkan ICDs (e.g. Lavapipe),
+/// avoiding Mesa's `VK_SEMAPHORE_WAIT_ANY_BIT` multi-semaphore `pthread_cond_timedwait` spin loop
+/// while waking immediately on GPU progress completions and within <=20 ms on host-side changes.
+const CPU_SINGLE_WAIT_POLL: Duration = Duration::from_millis(20);
 
 /// The completion side: what the completion thread has to do, and its two timeline semaphores.
 pub(crate) struct Done {
@@ -91,8 +95,8 @@ enum Waiting {
     /// On the host, for a change of the state.
     Host,
     /// On the GPU; `progress` where it waits for the progress semaphore too, so that more work in
-    /// flight needs no wake.
-    Gpu { progress: bool },
+    /// flight needs no wake, and `single` when waiting on `progress` alone with a bounded timeout.
+    Gpu { progress: bool, single: bool },
 }
 
 struct Retiree {
@@ -306,7 +310,7 @@ impl Done {
                 lock(&self.step)
             ),
             Waiting::Host => "on the host, for a change of the completion side's state".to_owned(),
-            Waiting::Gpu { progress } => format!(
+            Waiting::Gpu { progress, .. } => format!(
                 "on the GPU, for any of the values {:?} ({} the progress semaphore's first, then \
                  the watched events', the wake semaphore's last), the wake semaphore's counter {}",
                 state.waits_for,
@@ -335,7 +339,8 @@ impl Done {
     fn wake(&self, state: &mut DoneState, device: &ash::Device, flight_only: bool) {
         match state.waiting {
             Waiting::Not => return,
-            Waiting::Gpu { progress: true } if flight_only => return,
+            Waiting::Gpu { progress: true, .. } if flight_only => return,
+            Waiting::Gpu { single: true, .. } => return,
             Waiting::Host => self.changed.notify_one(),
             Waiting::Gpu { .. } => {
                 state.woken += 1;
@@ -956,31 +961,46 @@ pub(crate) fn run(core: Arc<Core>) {
         let mut semaphores = Vec::new();
         let mut values = Vec::new();
         let target = (state.flight.front()).map(|retiree| retiree.value.max(behind.unwrap_or(0)));
+        let single_progress_wait = core.cpu_icd && target.is_some() && state.watched.is_empty();
         if let Some(value) = target {
             semaphores.push(done.progress);
             values.push(value);
         }
-        for event in &state.watched {
-            if let Some(value) = event.next_pending() {
-                semaphores.push(event.semaphore);
-                values.push(value);
+        if !single_progress_wait {
+            for event in &state.watched {
+                if let Some(value) = event.next_pending() {
+                    semaphores.push(event.semaphore);
+                    values.push(value);
+                }
             }
+            semaphores.push(done.wake);
+            values.push(state.woken + 1);
         }
-        semaphores.push(done.wake);
-        values.push(state.woken + 1);
         state.waiting = Waiting::Gpu {
             progress: target.is_some(),
+            single: single_progress_wait,
         };
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         state.waits_for.clone_from(&values);
         drop(state);
-        let wait = vk::SemaphoreWaitInfo::default()
-            .flags(vk::SemaphoreWaitFlags::ANY)
-            .semaphores(&semaphores)
-            .values(&values);
+        let wait = if single_progress_wait {
+            vk::SemaphoreWaitInfo::default()
+                .semaphores(&semaphores)
+                .values(&values)
+        } else {
+            vk::SemaphoreWaitInfo::default()
+                .flags(vk::SemaphoreWaitFlags::ANY)
+                .semaphores(&semaphores)
+                .values(&values)
+        };
+        let timeout = if single_progress_wait {
+            CPU_SINGLE_WAIT_POLL.as_nanos() as u64
+        } else {
+            u64::MAX
+        };
         // SAFETY: every semaphore is a timeline semaphore of the device, live while the state
         // holds its event or the core lives.
-        let result = unsafe { device.wait_semaphores(&wait, u64::MAX) };
+        let result = unsafe { device.wait_semaphores(&wait, timeout) };
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         core.counters.event_read(crate::counters::event_step::WAKE);
         state = done.lock();

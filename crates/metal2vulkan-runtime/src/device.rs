@@ -264,6 +264,7 @@ pub(crate) struct Core {
     /// requirements allow.
     pub(crate) device_local: u32,
     unified_memory: bool,
+    pub(crate) cpu_icd: bool,
     pub(crate) counters: Counters,
     /// What the device's timestamps count.
     pub(crate) ticks: Ticks,
@@ -807,6 +808,7 @@ impl Device {
         } else {
             Arc::clone(&runtime)
         };
+        let cpu_icd = properties.properties.device_type == vk::PhysicalDeviceType::CPU;
         let unified_memory = matches!(
             properties.properties.device_type,
             vk::PhysicalDeviceType::INTEGRATED_GPU | vk::PhysicalDeviceType::CPU
@@ -931,6 +933,7 @@ impl Device {
             coherence: crate::coherence::Coherence::of(&capabilities.memory, memory_types, atom),
             device_local,
             unified_memory,
+            cpu_icd,
             counters,
             ticks,
             calibrated,
