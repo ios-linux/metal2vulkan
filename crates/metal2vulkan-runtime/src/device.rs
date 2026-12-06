@@ -447,6 +447,12 @@ pub(crate) struct Queues {
 #[non_exhaustive]
 #[derive(Clone, Default)]
 pub struct DeviceOptions {
+    /// No Metal counterpart: when `true`, command buffers skip Vulkan timestamp query pools
+    /// (`vkCmdWriteTimestamp2` and `vkGetQueryPoolResults`) and run untimed. Intended for CPU
+    /// Vulkan drivers such as Mesa Lavapipe whose `vkGetQueryPoolResults` stalls until the entire
+    /// device goes idle, serializing completions across queues. Defaults to `false` (timestamps
+    /// enabled).
+    pub disable_timestamps: bool,
     /// The consumer's hooks around each allocation of the pool: its map before any of its blocks
     /// goes out, and its unmap before the allocation is freed. `None` where the consumer keeps no
     /// mapping of its own.
@@ -946,7 +952,7 @@ impl Device {
             work,
             done,
             reaper: Reaper::new(),
-            stamps: StampPools::new(),
+            stamps: StampPools::new(options.disable_timestamps),
             occlusion: OcclusionPools::new(),
             buffer_sets: crate::bound::SetPools::new(),
             layout,
