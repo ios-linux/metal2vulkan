@@ -181,6 +181,26 @@ fn disable_timestamps_skips_query_pools_and_completes_command_buffers() {
         assert_eq!(cb.status(), CommandBufferStatus::Completed, "{name}");
         assert_eq!(cb.gpu_start_time(), 0, "{name}: untimed gpu_start_time");
         assert_eq!(cb.gpu_end_time(), 0, "{name}: untimed gpu_end_time");
+        assert!(
+            queue.expected_run().is_some(),
+            "{name}: untimed retirement must feed QueueInner::ran so batching and IN_FLIGHT=3 stay active"
+        );
+        // Commit a short burst to exercise multi-CB batching under disable_timestamps.
+        let mut burst = Vec::new();
+        for byte in 1u8..=4 {
+            let bcb = queue.command_buffer().expect("burst cb");
+            let mut blit = bcb.blit_command_encoder().expect("burst blit");
+            blit.fill_buffer(&buf, 0..256, byte).expect("burst fill");
+            blit.end_encoding();
+            bcb.commit().expect("burst commit");
+            burst.push(bcb);
+        }
+        for bcb in &burst {
+            finished(name, bcb);
+            assert_eq!(bcb.status(), CommandBufferStatus::Completed, "{name}");
+            assert_eq!(bcb.gpu_start_time(), 0, "{name}: burst untimed gpu_start_time");
+            assert_eq!(bcb.gpu_end_time(), 0, "{name}: burst untimed gpu_end_time");
+        }
         let metrics = device.counters().metrics();
         let gauges = device.counters().gauges();
         assert_eq!(gauges.timestamp_pools, 0, "{name}: no timestamp pools allocated");

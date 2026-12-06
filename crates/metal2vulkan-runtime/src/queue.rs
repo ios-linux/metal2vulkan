@@ -18,6 +18,13 @@ pub struct CommandQueue {
     device: Device,
 }
 
+#[cfg(test)]
+impl CommandQueue {
+    pub(crate) fn expected_run(&self) -> Option<u64> {
+        self.inner.expected_run()
+    }
+}
+
 /// The queue itself: what its command buffers and the submit thread hold.
 pub(crate) struct QueueInner {
     max: u32,

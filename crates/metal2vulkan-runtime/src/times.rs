@@ -362,6 +362,11 @@ impl StampPools {
         }
     }
 
+    /// Whether timestamp queries are disabled on this device (`DeviceOptions::disable_timestamps`).
+    pub(crate) fn disabled(&self) -> bool {
+        self.disabled
+    }
+
     /// A free pair, both its queries reset: one given back, else the next of the newest pool, else
     /// the first of a new pool; `None` where timestamps are disabled, or every pair is taken and
     /// the device refuses a pool, or refused one before. A new pool is counted
