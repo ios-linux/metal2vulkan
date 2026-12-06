@@ -2143,9 +2143,7 @@ impl Device {
             sampled,
             sampled_is_attachment,
             pool_key: pool_key.filter(|_| {
-                matches!(backing, Backing::Placed(_))
-                    && bytes <= MAX_ENTRY_BYTES
-                    && shadowing.is_none()
+                matches!(backing, Backing::Placed(_)) && bytes <= MAX_ENTRY_BYTES
             }),
             storage,
             home,

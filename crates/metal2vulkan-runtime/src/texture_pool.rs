@@ -2,8 +2,9 @@
 //! `VkImageView`s.
 //!
 //! Only plain, single-sample, non-array 2D Private textures placed in texture blocks
-//! ([`Backing::Placed`]) without shadow state enter the pool, and only in [`crate::reaper::free`]
-//! once every command buffer and upload that named them has retired and set 1 has been vacated.
+//! ([`Backing::Placed`]) enter the pool (any independent shadow image owned by `Image::shadowing`
+//! retires via `Free::Shadow`), and only in [`crate::reaper::free`] once every command buffer and
+//! upload that named them has retired and set 1 has been vacated.
 //! Reused handles always receive a fresh `Arc<Image>` with `homed = false`, `first = UNDEFINED`,
 //! and `zero = Some(...)`, so read-before-write textures stay zero-initialized while full-extent
 //! `LoadAction::Clear` / `DontCare` render targets still skip homing.
