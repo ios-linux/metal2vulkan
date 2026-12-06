@@ -248,6 +248,8 @@ enum ClosingKind {
 pub(crate) struct PassProbe {
     pub(crate) prev_clean_render: bool,
     pub(crate) prev_written_tex: Vec<u32>,
+    pub(crate) prev_read_tex: Vec<u32>,
+    pub(crate) curr_read_tex: Vec<u32>,
     pub(crate) curr_intra_cb: bool,
     pub(crate) curr_overlapped: bool,
 }
@@ -256,6 +258,8 @@ impl PassProbe {
     pub(crate) fn reset_chain(&mut self) {
         self.prev_clean_render = false;
         self.prev_written_tex.clear();
+        self.prev_read_tex.clear();
+        self.curr_read_tex.clear();
         self.curr_intra_cb = false;
         self.curr_overlapped = false;
     }
@@ -1360,6 +1364,7 @@ impl Building {
                 self.owed = None;
                 self.owed_all = false;
                 self.args_unordered = false;
+                self.pass_probe.reset_chain();
                 if let Some(recorder) = &mut self.gpu.recorder {
                     recorder.hazards.clear();
                 }
@@ -1423,6 +1428,7 @@ impl Building {
     pub(crate) fn command(&mut self, reach: Reach) -> Result<vk::CommandBuffer, Error> {
         let command = self.current()?;
         self.settle();
+        self.pass_probe.reset_chain();
         if let Some(owed) = self.owed {
             self.barrier(command, reach, owed.metric());
             self.hazards().clear();
@@ -1437,6 +1443,7 @@ impl Building {
     pub(crate) fn current_command(&mut self) -> Result<vk::CommandBuffer, Error> {
         let command = self.current()?;
         self.settle();
+        self.pass_probe.reset_chain();
         Ok(command)
     }
 
@@ -1457,14 +1464,20 @@ impl Building {
     }
 
     /// [`ordered_command`](Self::ordered_command)'s command buffer for a command whose first
-    /// barrier is [`lead`](Self::lead)'s (a blit's or a render pass's), the end barrier the last
-    /// blit left kept for it to join.
+    /// barrier is [`lead`](Self::lead)'s (a blit's), resetting the consecutive render-pass chain.
     pub(crate) fn leading_command(&mut self) -> Result<vk::CommandBuffer, Error> {
+        self.pass_probe.reset_chain();
+        self.leading_render_command()
+    }
+
+    /// Like [`leading_command`](Self::leading_command) for a render pass, preserving
+    /// [`PassProbe`](Self::pass_probe) so `render_encoder` can inspect the preceding render pass's
+    /// read/write sets before recording the new pass.
+    pub(crate) fn leading_render_command(&mut self) -> Result<vk::CommandBuffer, Error> {
         let command = self.current()?;
         self.owed = None;
         self.owed_all = false;
         self.args_unordered = false;
-        self.pass_probe.reset_chain();
         self.hazards().clear();
         Ok(command)
     }

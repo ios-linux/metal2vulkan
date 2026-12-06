@@ -1292,7 +1292,7 @@ fn begin(
     let first_discard =
         building.overs_before_overwrite(overs(), false, pass.discarded_imported_target())?;
     let opens = building.opens_command_buffer();
-    let command = building.leading_command()?;
+    let command = building.leading_render_command()?;
     // The attachments and resolve textures the pass writes, marked after `leading_command`, which
     // may have split the recording at a signal: the marks are the pass's own segment's
     // (`crate::over::ManagedOvers`).
@@ -1350,6 +1350,7 @@ fn begin(
         s.barrier(vk::ImageLayout::UNDEFINED, to)
     }));
     let device = &core.device;
+    building.pass_probe.curr_read_tex.clear();
     if !opens {
         let att_overlap = pass
             .targets()
@@ -1360,9 +1361,15 @@ fn begin(
                     .into_iter()
                     .flatten(),
             )
-            .any(|id| building.pass_probe.prev_written_tex.contains(&id));
+            .any(|id| {
+                building.pass_probe.prev_written_tex.contains(&id)
+                    || building.pass_probe.prev_read_tex.contains(&id)
+            });
         building.pass_probe.curr_intra_cb = true;
-        building.pass_probe.curr_overlapped = !building.pass_probe.prev_clean_render || att_overlap;
+        building.pass_probe.curr_overlapped = !building.pass_probe.prev_clean_render
+            || att_overlap
+            || !away.is_empty()
+            || visibility.is_some();
         building.count(Metric::IntraCbRenderPasses);
     } else {
         building.pass_probe.curr_intra_cb = false;
@@ -3342,6 +3349,48 @@ impl RenderCommandEncoder {
             || factors.is_some_and(|(buffer, _)| buffer.managed_overs().is_some())
             || overs;
         self.draw_aliases()?;
+        {
+            let draws = &self
+                .pipeline
+                .as_ref()
+                .expect("checked above")
+                .inner
+                .compiled
+                .draws;
+            let tables = &self
+                .scratch
+                .as_ref()
+                .expect("an encoder holds its scratch until it ends")
+                .tables;
+            let building = (self.building.as_mut())
+                .expect("an encoder holds its command buffer's recording until it ends");
+            let unbound = draws.reads_unbound || draws.writes_unbound || commands;
+            self.pass_unbound |= unbound;
+            let probe = &mut building.pass_probe;
+            for &(table, slot, _) in &draws.textures {
+                if let Some(t) = tables[table].texture(slot) {
+                    let id = t.hazard_id();
+                    if probe.curr_read_tex.len() < 32 && !probe.curr_read_tex.contains(&id) {
+                        probe.curr_read_tex.push(id);
+                    }
+                    if probe.curr_intra_cb
+                        && !probe.curr_overlapped
+                        && probe.prev_written_tex.contains(&id)
+                    {
+                        probe.curr_overlapped = true;
+                    }
+                }
+            }
+            if probe.curr_intra_cb
+                && !probe.curr_overlapped
+                && (unbound
+                    || draws.writes_memory
+                    || !self.declared.each.is_empty()
+                    || !self.declared.heaps.is_empty())
+            {
+                probe.curr_overlapped = true;
+            }
+        }
         match each {
             true => self.draw_reaches(reads, [index_buffer, arguments], overs, commands)?,
             false => {
@@ -4090,17 +4139,6 @@ impl RenderCommandEncoder {
             .chain(factors);
         let unbound = draws.reads_unbound || draws.writes_unbound || commands;
         building.may_use_unbound_memory |= unbound;
-        self.pass_unbound |= unbound;
-        if building.pass_probe.curr_intra_cb && !building.pass_probe.curr_overlapped {
-            let tex_overlap = draws.textures.iter().any(|&(table, slot, _)| {
-                tables[table]
-                    .texture(slot)
-                    .is_some_and(|t| building.pass_probe.prev_written_tex.contains(&t.hazard_id()))
-            });
-            if unbound || tex_overlap {
-                building.pass_probe.curr_overlapped = true;
-            }
-        }
         let copies = match overs {
             false => over::Copies::default(),
             true => {
@@ -4540,7 +4578,14 @@ impl RenderCommandEncoder {
         if building.pass_probe.curr_intra_cb && !building.pass_probe.curr_overlapped {
             building.count(Metric::DisjointIntraCbRenderPasses);
         }
-        let clean = !self.wrote && !self.pass_unbound && self.visibility.is_none();
+        let clean = !self.wrote
+            && !self.pass_unbound
+            && self.visibility.is_none()
+            && self.moved.is_empty()
+            && self.pass.targets().all(|t| !t.moves())
+            && self.pass.stand_ins().next().is_none()
+            && (!self.pass.resolving
+                || self.pass.resolves().all(|r| !r.moves() && r.copy.is_none()));
         building.pass_probe.prev_clean_render = clean;
         building.pass_probe.prev_written_tex.clear();
         if clean {
@@ -4554,6 +4599,14 @@ impl RenderCommandEncoder {
                     .prev_written_tex
                     .extend(self.pass.resolves().map(|r| r.texture.hazard_id()));
             }
+            std::mem::swap(
+                &mut building.pass_probe.prev_read_tex,
+                &mut building.pass_probe.curr_read_tex,
+            );
+            building.pass_probe.curr_read_tex.clear();
+        } else {
+            building.pass_probe.prev_read_tex.clear();
+            building.pass_probe.curr_read_tex.clear();
         }
         building.pass_probe.curr_intra_cb = false;
         building.pass_probe.curr_overlapped = false;
