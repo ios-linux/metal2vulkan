@@ -18,7 +18,7 @@ pub struct CommandQueue {
     device: Device,
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
 impl CommandQueue {
     pub(crate) fn expected_run(&self) -> Option<u64> {
         self.inner.expected_run()
