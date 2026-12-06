@@ -426,7 +426,7 @@ mod on_device {
             let third_texels = [102u8, 0, 255, 255].repeat(32);
             for (usage, index, barriers, kind) in [
                 (TextureUsage::RENDER_TARGET, 4097, 3, "render-target"),
-                (read_render, 4096, 5, "shader-read"),
+                (read_render, 4096, 4, "shader-read"),
             ] {
                 let index = Some(index);
                 let info = swapchain(USAGE);

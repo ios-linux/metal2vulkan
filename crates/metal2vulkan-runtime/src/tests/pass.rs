@@ -424,7 +424,7 @@ mod on_device {
                     after.bytes_copied - before.bytes_copied,
                     after.passes - before.passes,
                 ),
-                (1, 3, 0, 1),
+                (1, 2, 0, 1),
                 "{name}: submissions, barriers, bytes copied, passes"
             );
             // `colors` (2 mips) and `stencil` (no sampled view) allocate attachment views;
@@ -485,7 +485,7 @@ mod on_device {
                     after.barriers - before.barriers,
                     after.passes - before.passes,
                 ),
-                (1, 4, 2),
+                (1, 3, 2),
                 "{name}: submissions, barriers, passes"
             );
             assert_eq!(
@@ -1032,8 +1032,8 @@ mod on_device {
                     after.barriers - before.barriers,
                     after.passes - before.passes,
                 ),
-                (4, 1, 1, 6, 4),
-                "{name}: four passes on same target coalesce 9 -> 6 barriers"
+                (4, 0, 1, 5, 4),
+                "{name}: four passes on same target coalesce 9 -> 5 barriers"
             );
             assert_eq!(
                 read(&a, 0, 0, 4),
@@ -1123,8 +1123,8 @@ mod on_device {
                     after.segment_end_barriers - before.segment_end_barriers,
                     after.barriers - before.barriers,
                 ),
-                (2, 2, 2, 6),
-                "{name}: signal between passes settles pass 1 home in segment 1"
+                (2, 0, 2, 4),
+                "{name}: signal between passes coalesces each segment's trailing pass home into its segment end"
             );
             assert_eq!(
                 read(&a, 0, 0, 4),
@@ -1223,8 +1223,8 @@ mod on_device {
                     closed.0 - closings.0,
                     closed.1 - closings.1,
                 ),
-                (1, 0, 2, 1, 4, 1, 1),
-                "{name}: render pass + copy_from_texture coalesce 5 -> 4 barriers"
+                (1, 0, 1, 1, 3, 1, 1),
+                "{name}: render pass + copy_from_texture coalesce 5 -> 3 barriers"
             );
             assert_eq!(
                 read(&b, 0, 0, 4),
@@ -1269,8 +1269,8 @@ mod on_device {
                     closed.0 - closings.0,
                     closed.1 - closings.1,
                 ),
-                (2, 0, 3, 1, 6, 2, 2),
-                "{name}: pass -> blit -> pass -> blit coalesces 8 -> 6 barriers"
+                (2, 0, 2, 1, 5, 2, 2),
+                "{name}: pass -> blit -> pass -> blit coalesces 8 -> 5 barriers"
             );
             let contents = out.contents().expect("a Shared buffer");
             // SAFETY: the command buffer completed and `out` is 256 bytes of Shared memory.

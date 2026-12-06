@@ -132,8 +132,8 @@ mod on_device {
                     after.submissions - before.submissions,
                     after.barriers - before.barriers
                 ),
-                (1, u64::from(LEVELS) + 1),
-                "{name}: submissions, barriers (the chain's and the segment's end)"
+                (1, u64::from(LEVELS)),
+                "{name}: submissions, barriers (the chain's leading/inter-level and coalesced segment end)"
             );
             assert_eq!(level_bytes(name, &mipmapped, 0), first, "{name}: level 0");
             let mut worst = 0.0f32;
