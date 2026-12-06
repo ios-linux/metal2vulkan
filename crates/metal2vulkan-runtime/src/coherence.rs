@@ -108,6 +108,10 @@ impl Range {
         )
     }
 
+    pub(crate) fn intersects(self, other: Range) -> bool {
+        self.memory == other.memory && self.start < other.end && other.start < self.end
+    }
+
     fn bytes(self) -> u64 {
         self.end - self.start
     }

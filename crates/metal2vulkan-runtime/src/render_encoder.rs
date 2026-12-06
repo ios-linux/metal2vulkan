@@ -2355,13 +2355,22 @@ impl RenderCommandEncoder {
     /// order its draws after every earlier command and before every later one. A later draw that
     /// may read beyond its slots while an attachment of the pass in the heap is out of its home
     /// layout counts in [`Metrics::unslotted_attachment_reads`](crate::Metrics::unslotted_attachment_reads), as Vulkan leaves
-    /// such a read undefined.
+    /// such a read undefined. It is a read of each texture of the heap placed over another
+    /// resource's bytes and not yet moved from the undefined layout it is made in
+    /// (`crate::alias`), which a draw may reach next through an address: its move goes at the
+    /// head of the segment the pass is in.
     ///
     /// Err: [`Error::NoSuchBlock`] for a number no handle names.
     pub fn use_heap(&mut self, heap: BlockId) -> Result<(), Error> {
         let building = self.building();
         let block = building.device.block(heap)?;
         building.keep_block(&block);
+        let unmoved = alias::unmoved(building.device.core(), heap);
+        let uses = alias::uses(unmoved.iter().map(|place| (Some(place), Access::Read)));
+        if !uses.is_empty() {
+            // A read moves nothing in place, so the rendering goes on.
+            building.aliases(&uses, true)?;
+        }
         if !self.declared.heaps.contains(&heap) {
             self.declared.heaps.push(heap);
             // An attachment in the heap that the pass holds out of its home layout.
@@ -3616,12 +3625,13 @@ impl RenderCommandEncoder {
             .filter_map(|&(_, index)| tables[VERTEX].buffer(index))
             .chain(index.into_iter().flatten().map(BufferObject::object))
             .chain(factors);
+        let unbound = draws.reads_unbound || draws.writes_unbound || commands;
+        building.may_use_unbound_memory |= unbound;
         let copies = match overs {
             false => over::Copies::default(),
             true => {
                 // The buffers it reads owe copies back only where it reaches memory outside its
                 // resources or such an image is ahead of its buffer.
-                let unbound = draws.reads_unbound || draws.writes_unbound || commands;
                 let buffers = unbound || building.overs_ahead();
                 let vertex = (vertex_reads.clone())
                     .filter(|_| buffers)
