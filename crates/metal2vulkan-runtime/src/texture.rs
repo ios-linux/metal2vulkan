@@ -1419,12 +1419,8 @@ impl Drop for TextureInner {
         let attachments =
             (self.attachments.get_mut()).unwrap_or_else(std::sync::PoisonError::into_inner);
         if !attachments.views.is_empty() {
-            let park_image = match (&self.view, &self.body) {
-                (None, Body::Image(image))
-                    if image.pool_key.is_some() && core.texture_pool.enabled() =>
-                {
-                    Some(image)
-                }
+            let park_image = match &self.body {
+                Body::Image(image) => Some(image),
                 _ => None,
             };
             let mut destroy = Vec::new();
@@ -3933,11 +3929,22 @@ fn whole(aspects: vk::ImageAspectFlags) -> vk::ImageSubresourceRange {
     }
 }
 
-fn is_identity_component_mapping(components: vk::ComponentMapping) -> bool {
-    components.r == vk::ComponentSwizzle::IDENTITY
-        && components.g == vk::ComponentSwizzle::IDENTITY
-        && components.b == vk::ComponentSwizzle::IDENTITY
-        && components.a == vk::ComponentSwizzle::IDENTITY
+pub(crate) fn is_identity_component_mapping(components: vk::ComponentMapping) -> bool {
+    use vk::ComponentSwizzle as C;
+    matches!(components.r, C::IDENTITY | C::R)
+        && matches!(components.g, C::IDENTITY | C::G)
+        && matches!(components.b, C::IDENTITY | C::B)
+        && matches!(components.a, C::IDENTITY | C::A)
+}
+
+pub(crate) fn normalize_component_mapping(
+    components: vk::ComponentMapping,
+) -> vk::ComponentMapping {
+    if is_identity_component_mapping(components) {
+        vk::ComponentMapping::default()
+    } else {
+        components
+    }
 }
 
 /// The image, its memory and the memory's bytes, its views (the sampled view and the storage
@@ -4452,7 +4459,7 @@ impl Made {
                 Some(view(
                     shape.view_type,
                     (plan.format, own),
-                    components,
+                    normalize_component_mapping(components),
                     aspect,
                     single_2d,
                 )?)
@@ -5075,15 +5082,16 @@ impl TextureInner {
     }
 
     /// A single-level storage view of each of its first `levels` levels, from its first, of its
-    /// storage element's type, format and layers ([`storage_view_type`]): the views its run of
-    /// level elements holds ([`TextureObject::hold_levels`]).
+    /// storage element's type, format and layers ([`storage_view_type`]): returns `(all_views,
+    /// owned_views)` where cached views live in `Image::derived_views` and only `owned_views`
+    /// overflow views must be destroyed when the [`LevelRun`] drops.
     ///
     /// Err: [`Error::Vulkan`] where a view cannot be made; what was made is destroyed.
-    fn level_views(&self, levels: u32) -> Result<Vec<vk::ImageView>, Error> {
+    fn level_views(&self, levels: u32) -> Result<(Vec<vk::ImageView>, Vec<vk::ImageView>), Error> {
         let shape = shape(&self.descriptor)?;
         let view_type = storage_view_type(shape.view_type);
         let [level, layer] = self.base();
-        let image = self.imaged().image;
+        let imaged = self.imaged();
         let storage = vk::ImageUsageFlags::STORAGE;
         // An sRGB texture's level views are its UNORM twin's, as its storage element is.
         let (format, usage) = match self.twin {
@@ -5091,6 +5099,7 @@ impl TextureInner {
             None => (self.format, (self.views_usage).map(|usage| usage & storage)),
         };
         let mut views = Vec::with_capacity(levels as usize);
+        let mut owned_views = Vec::new();
         for at in level..level + levels {
             let range = vk::ImageSubresourceRange {
                 aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -5102,21 +5111,23 @@ impl TextureInner {
             let components = vk::ComponentMapping::default();
             // SAFETY: the image is bound, of the storage usage its storage element has, lists the
             // view's format, and holds the range: the texture's levels and layers.
-            let made = unsafe {
-                image_view(
-                    &self.core, image, view_type, format, components, range, usage,
-                )
-            };
+            let made =
+                unsafe { imaged.cached_view(view_type, format, components, range, usage) };
             match made {
-                Ok(view) => views.push(view),
+                Ok((view, owned)) => {
+                    views.push(view);
+                    if owned {
+                        owned_views.push(view);
+                    }
+                }
                 Err(error) => {
-                    // SAFETY: nothing used the views.
-                    unsafe { destroy_views(&self.core.device, views) };
+                    // SAFETY: nothing used the uncached owned views.
+                    unsafe { destroy_views(&self.core.device, owned_views) };
                     return Err(error);
                 }
             }
         }
-        Ok(views)
+        Ok((views, owned_views))
     }
 
     /// Whether it has a storage element: a storage view of its image, or a texture buffer's view
@@ -5466,7 +5477,15 @@ impl Texture {
             };
             // SAFETY: the image is bound, lists the view's format, has the view's usage, and holds
             // the range: the texture's levels and layers hold the view's.
-            unsafe { imaged.cached_view(view_type, format, components, range(aspect), usage) }
+            unsafe {
+                imaged.cached_view(
+                    view_type,
+                    format,
+                    normalize_component_mapping(components),
+                    range(aspect),
+                    usage,
+                )
+            }
         };
         let renders =
             vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
@@ -6997,9 +7016,9 @@ pub(crate) trait TextureObject {
                 max: crate::floor::LEVEL_ELEMENTS / crate::floor::LEVEL_RUN,
             }));
         }
-        let views = match inner.stores() {
+        let (views, owned_views) = match inner.stores() {
             true => inner.level_views(levels)?,
-            false => Vec::new(),
+            false => (Vec::new(), Vec::new()),
         };
         let core = &inner.core;
         // SAFETY: each view is live, of the device and of the texture's image, which is in the
@@ -7008,12 +7027,15 @@ pub(crate) trait TextureObject {
         let placed = unsafe { (core.arrays).place_levels(&core.device, &core.counters, &views) };
         match placed {
             Ok(first) => {
-                *run = Some(LevelRun { first, views });
+                *run = Some(LevelRun {
+                    first,
+                    views: owned_views,
+                });
                 Ok(())
             }
             Err(error) => {
-                // SAFETY: nothing used the views.
-                unsafe { destroy_views(&core.device, views) };
+                // SAFETY: nothing used the uncached owned views.
+                unsafe { destroy_views(&core.device, owned_views) };
                 Err(error)
             }
         }

@@ -231,6 +231,30 @@ fn an_index_has_one_owner_the_object_placed_there_last() {
 }
 
 #[test]
+fn identity_component_mapping_accepts_explicit_rgba_and_normalizes() {
+    use crate::texture::{is_identity_component_mapping, normalize_component_mapping};
+    use vk::ComponentSwizzle as C;
+    let parts = |m: vk::ComponentMapping| [m.r, m.g, m.b, m.a].map(|c| c.as_raw());
+    let identity = vk::ComponentMapping::default();
+    let explicit_rgba = components(identity, TextureSwizzleChannels::DEFAULT).unwrap();
+    assert!(is_identity_component_mapping(identity));
+    assert!(is_identity_component_mapping(explicit_rgba));
+    assert_eq!(
+        parts(normalize_component_mapping(explicit_rgba)),
+        parts(identity),
+        "explicit R/G/B/A from components(DEFAULT) must normalize to IDENTITY for sampled_is_attachment reuse"
+    );
+    let swizzled = vk::ComponentMapping {
+        r: C::B,
+        g: C::G,
+        b: C::R,
+        a: C::A,
+    };
+    assert!(!is_identity_component_mapping(swizzled));
+    assert_eq!(parts(normalize_component_mapping(swizzled)), parts(swizzled));
+}
+
+#[test]
 fn a_views_components_are_the_swizzle_over_the_formats_mapping() {
     use vk::ComponentSwizzle as C;
     let mapping = |r, g, b, a| vk::ComponentMapping { r, g, b, a };
