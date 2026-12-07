@@ -447,6 +447,7 @@ pub struct RenderPassDescriptor {
     /// ([`RenderPassKind::SamplePositions`]): other positions at a sample count whose locations the
     /// device does not offer, or in a pass with a depth attachment. A draw whose fragment function interpolates at a sample in such a
     /// pass is not built either ([`DrawKind::SamplePositions`](crate::DrawKind::SamplePositions)).
+    pub sample_positions: Vec<crate::SamplePosition>,
     /// Optional Vulkan `VkRenderingInfo::renderArea` hint `[x, y, width, height]` (`None` by
     /// default).
     ///
@@ -455,7 +456,6 @@ pub struct RenderPassDescriptor {
     /// rectangle is non-empty and contained within the pass's Vulkan reach. Ignored on `Clear` or
     /// `DontCare` passes so Metal's full-reach clear/discard semantics remain exact.
     pub render_area: Option<[u32; 4]>,
-    pub sample_positions: Vec<crate::SamplePosition>,
 }
 
 impl RenderPassDescriptor {
