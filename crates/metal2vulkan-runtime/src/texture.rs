@@ -342,6 +342,7 @@ pub(crate) struct AttachmentView {
     /// Its first layer: a slice, or a 3D image's depth plane.
     layer: u32,
     layers: u32,
+    key: DerivedViewKey,
     view: vk::ImageView,
 }
 
@@ -515,12 +516,13 @@ struct View {
 }
 
 /// Maximum derived `VkImageView` handles cached on an `Image` to avoid repeated
-/// `vkCreateImageView` queue-lock stalls on Lavapipe for per-frame `newTextureView` calls.
-const MAX_CACHED_DERIVED_VIEWS: usize = 8;
+/// `vkCreateImageView` queue-lock stalls on Lavapipe for per-frame `newTextureView` and
+/// recycled attachment-view calls.
+const MAX_CACHED_DERIVED_VIEWS: usize = 16;
 
 /// Cache key for a derived `VkImageView` owned by an [`Image`].
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct DerivedViewKey {
+pub(crate) struct DerivedViewKey {
     view_type: vk::ImageViewType,
     format: vk::Format,
     components: [vk::ComponentSwizzle; 4],
@@ -1286,6 +1288,25 @@ impl Image {
         }
         Ok((view, true))
     }
+
+    /// Removes and returns a previously parked derived `VkImageView` matching `key`, transferring
+    /// sole ownership back to the caller (used for recycled attachment views on pooled images).
+    fn take_cached_view(&self, key: DerivedViewKey) -> Option<vk::ImageView> {
+        let mut cache = lock(&self.derived_views);
+        let pos = cache.iter().position(|&(k, _)| k == key)?;
+        Some(cache.swap_remove(pos).1)
+    }
+
+    /// Parks an owned `VkImageView` into `self.derived_views` for reuse across `TexturePool`
+    /// recycles. Returns `true` if parked (caller must not destroy `view`), `false` if full.
+    fn park_cached_view(&self, key: DerivedViewKey, view: vk::ImageView) -> bool {
+        let mut cache = lock(&self.derived_views);
+        if cache.len() >= MAX_CACHED_DERIVED_VIEWS || cache.iter().any(|&(k, _)| k == key) {
+            return false;
+        }
+        cache.push((key, view));
+        true
+    }
 }
 
 impl Drop for Image {
@@ -1293,14 +1314,17 @@ impl Drop for Image {
         let released = (self.released.get_mut())
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        let extra: Vec<vk::ImageView> = (self.derived_views.get_mut())
+        let derived: Vec<(DerivedViewKey, vk::ImageView)> = (self.derived_views.get_mut())
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .drain(..)
-            .map(|(_, view)| view)
             .collect();
-        if !extra.is_empty() {
+        let recyclable = !self.shadow
+            && self.pool_key.is_some()
+            && self.core.texture_pool.enabled();
+        if !recyclable && !derived.is_empty() {
             // Release cached derived views strictly ahead of the image under the same retirement
             // mark so every `VkImageView` is destroyed before its `VkImage`.
+            let extra: Vec<vk::ImageView> = derived.iter().map(|&(_, view)| view).collect();
             self.core
                 .pool
                 .release_marked(&self.core, Free::LevelViews(extra), released);
@@ -1319,6 +1343,7 @@ impl Drop for Image {
                         self.backing,
                         self.bytes,
                         [self.sampled, self.storage],
+                        derived,
                         self.sampled_is_attachment,
                         self.feedback_hint.load(Ordering::Relaxed),
                     )))
@@ -1395,8 +1420,31 @@ impl Drop for TextureInner {
         let attachments =
             (self.attachments.get_mut()).unwrap_or_else(std::sync::PoisonError::into_inner);
         if !attachments.views.is_empty() {
-            let views = attachments.views.drain(..).map(|(a, _)| a.view).collect();
-            core.reaper.give(Job::Free(Free::AttachmentViews(views)));
+            let park_image = match (&self.view, &self.body) {
+                (None, Body::Image(image))
+                    if image.pool_key.is_some() && core.texture_pool.enabled() =>
+                {
+                    Some(image)
+                }
+                _ => None,
+            };
+            let mut destroy = Vec::new();
+            let mut parked = 0u64;
+            for (a, _) in attachments.views.drain(..) {
+                if let Some(image) = park_image {
+                    if image.park_cached_view(a.key, a.view) {
+                        parked += 1;
+                        continue;
+                    }
+                }
+                destroy.push(a.view);
+            }
+            if parked > 0 {
+                core.counters.fall_by(Gauge::AttachmentViews, parked);
+            }
+            if !destroy.is_empty() {
+                core.reaper.give(Job::Free(Free::AttachmentViews(destroy)));
+            }
         }
         // A view's id and image are its parent's, which it keeps.
         if self.view.is_none() {
@@ -2163,13 +2211,14 @@ impl Device {
             .flatten();
         // SAFETY: the device is live, and `plan` was checked against its image format query; a
         // heap's or a buffer's block is the device's, and the texture holds it.
-        let (mut made, recycled_feedback_hint) =
+        let (mut made, recycled_feedback_hint, recycled_derived_views) =
             match pool_key.and_then(|key| core.texture_pool.take(key)) {
-                Some(recycled) => {
+                Some(mut recycled) => {
                     let hint = recycled.feedback_hint;
-                    (Ok(recycled.into_objects()), hint)
+                    let derived = std::mem::take(&mut recycled.derived_views);
+                    (Ok(recycled.into_objects()), hint, derived)
                 }
-                None => (unsafe { make(core, &d, &shape, &plan, bind) }, false),
+                None => (unsafe { make(core, &d, &shape, &plan, bind) }, false, Vec::new()),
             };
         // Where the linear image with the feedback usage does not lie as the texture's bytes do,
         // the one without it may: a draw then reads it through its shadow (`Plan::linear_loop`).
@@ -2265,7 +2314,7 @@ impl Device {
                     && bytes <= MAX_ENTRY_BYTES
             }),
             storage,
-            derived_views: Mutex::new(Vec::new()),
+            derived_views: Mutex::new(recycled_derived_views),
             home,
             attachment_reads,
             shadowing,
@@ -5420,8 +5469,24 @@ impl Texture {
             // the range: the texture's levels and layers hold the view's.
             unsafe { imaged.cached_view(view_type, format, components, range(aspect), usage) }
         };
-        let sampled_role =
-            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
+        let renders =
+            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
+        let can_share_attachment = matches!(
+            plan.sampled,
+            Some((components, aspect))
+                if shape.view_type == vk::ImageViewType::TYPE_2D
+                    && level_count == 1
+                    && shape.layers == 1
+                    && is_identity_component_mapping(components)
+                    && aspect == image.aspects
+        );
+        let sampled_role = vk::ImageUsageFlags::SAMPLED
+            | vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT
+            | if can_share_attachment {
+                renders
+            } else {
+                vk::ImageUsageFlags::empty()
+            };
         let sampled = (plan.sampled).map(|(components, aspect)| (components, aspect, sampled_role));
         let storage = (plan.storage || twin.is_some()).then_some((
             vk::ComponentMapping::default(),
@@ -5456,20 +5521,9 @@ impl Texture {
         // view is refused its index.
         made?;
         let image = inner.imaged();
-        let renders =
-            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
-        let sampled_is_attachment = matches!(
-            plan.sampled,
-            Some((components, aspect))
-                if sampled.is_some()
-                    && views_usage.is_none()
-                    && shape.view_type == vk::ImageViewType::TYPE_2D
-                    && level_count == 1
-                    && shape.layers == 1
-                    && is_identity_component_mapping(components)
-                    && aspect == image.aspects
-                    && image.usage.intersects(renders)
-        );
+        let effective_usage = views_usage.map_or(image.usage, |u| u & sampled_role);
+        let sampled_is_attachment =
+            sampled.is_some() && can_share_attachment && effective_usage.intersects(renders);
         let shadow = ShadowView::of(image, &plan, index, shape.view_type, range);
         let index = match index {
             Some(index) => {
@@ -6600,27 +6654,43 @@ pub(crate) trait TextureObject {
                     1 => vk::ImageViewType::TYPE_2D,
                     _ => vk::ImageViewType::TYPE_2D_ARRAY,
                 };
+                let components = vk::ComponentMapping::default();
+                let key = DerivedViewKey {
+                    view_type: kind,
+                    format: self.object().format,
+                    components: [components.r, components.g, components.b, components.a],
+                    aspect: range.aspect_mask,
+                    base_mip_level: range.base_mip_level,
+                    level_count: range.level_count,
+                    base_array_layer: range.base_array_layer,
+                    layer_count: range.layer_count,
+                    usage,
+                };
                 // SAFETY: the image is bound, of the texture's format, holds the level and layers
                 // (the texture's own, which lie in its image), or the level's depth plane, of a 3D
                 // image of the attachment usage, which its plan made 2D-array-compatible
                 // (`Plan::flags`), and has the attachment usage its render target usage or its
                 // resolves gave it (the caller's check).
-                let view = unsafe {
-                    image_view(
-                        core,
-                        image.image,
-                        kind,
-                        self.object().format,
-                        vk::ComponentMapping::default(),
-                        range,
-                        usage,
-                    )
-                }?;
+                let view = match image.take_cached_view(key) {
+                    Some(reused) => reused,
+                    None => unsafe {
+                        image_view(
+                            core,
+                            image.image,
+                            kind,
+                            self.object().format,
+                            components,
+                            range,
+                            usage,
+                        )
+                    }?,
+                };
                 core.counters.rise(Gauge::AttachmentViews);
                 let held = Arc::new(AttachmentView {
                     level: level_in_image,
                     layer: first,
                     layers,
+                    key,
                     view,
                 });
                 kept.views.push((Arc::clone(&held), take));

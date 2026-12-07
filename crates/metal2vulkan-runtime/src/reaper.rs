@@ -79,6 +79,7 @@ pub(crate) enum Free {
     /// image, and backing without adjusting `Gauge::Textures` (which already fell on retirement).
     PooledTexture {
         views: [Option<vk::ImageView>; 2],
+        derived_views: Vec<vk::ImageView>,
         image: vk::Image,
         backing: Backing,
     },
@@ -264,11 +265,15 @@ pub(crate) fn free(core: &Core, object: Free) {
         }
         Free::PooledTexture {
             views,
+            derived_views,
             image,
             backing,
         } => {
             // SAFETY: retired before entering the pool; no pending work or descriptor names it.
             unsafe {
+                for view in derived_views {
+                    device.destroy_image_view(view, None);
+                }
                 for view in views.into_iter().flatten() {
                     device.destroy_image_view(view, None);
                 }
