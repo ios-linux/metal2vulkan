@@ -1589,4 +1589,174 @@ mod on_device {
             },
         );
     }
+
+    #[test]
+    fn every_device_scopes_load_render_area_and_ignores_it_on_clear() {
+        let Some(library) = crate::tests::draw::on_device::examples() else {
+            return;
+        };
+        each_device("pass_scoped_render_area", |name, _, device| {
+            use crate::tests::draw::on_device::{descriptor, state, vertices, Buffers};
+            device
+                .grant_indices(IndexClass::Texture, 4096, 4)
+                .expect("a grant");
+            let state = state(
+                name,
+                &device,
+                &descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm),
+            );
+            let mut buffers = Buffers::new(&device);
+            let (positions, colors) = vertices(&device, &mut buffers);
+            let target = texture(
+                &device,
+                TextureType::Type2D,
+                PixelFormat::RGBA8Unorm,
+                [LEVEL, LEVEL],
+                1,
+                TextureUsage::RENDER_TARGET,
+                Some(4096),
+            );
+            let row = LEVEL as usize * 4;
+            let prior = filled(&PRIOR, (LEVEL * LEVEL) as usize);
+            let region = Region {
+                origin: [0; 3],
+                size: [LEVEL, LEVEL, 1],
+            };
+            target
+                .replace_region(
+                    region,
+                    0,
+                    0,
+                    crate::HostBytes::from(&prior[..]),
+                    row as u64,
+                    prior.len() as u64,
+                )
+                .expect("replace_region");
+
+            // 1. Load+Store pass with render_area = Some([8, 12, 16, 10]) writes only inside
+            //    [8..24, 12..22] and preserves every texel outside untouched.
+            let mut d = RenderPassDescriptor::default();
+            let c = &mut d.color_attachments[0];
+            c.texture = Some(target.clone());
+            c.load_action = LoadAction::Load;
+            c.store_action = StoreAction::Store;
+            d.render_area = Some([8, 12, 16, 10]);
+            let queue = device.new_command_queue(4).expect("a queue");
+            let cb = queue.command_buffer().expect("a command buffer");
+            let mut encoder = cb
+                .render_command_encoder(&d)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            encoder
+                .set_render_pipeline_state(&state)
+                .expect("pipeline state");
+            encoder
+                .set_vertex_buffer(Some(&positions), 0, 0)
+                .expect("positions");
+            encoder
+                .set_vertex_buffer(Some(&colors), 0, 1)
+                .expect("colors");
+            encoder
+                .draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0)
+                .expect("draw");
+            encoder.end_encoding();
+            run(name, &cb);
+            let got = read(&target, 0, 0, 4);
+            texels_are(name, "scoped Load+Store render_area", &got, |x, y| {
+                if (8..24).contains(&x) && (12..22).contains(&y) {
+                    DRAWN
+                } else {
+                    PRIOR
+                }
+            });
+
+            // 2. Clear+Store pass ignores render_area and clears the full reach (LEVEL x LEVEL),
+            //    while drawing inside the explicit scissor [8..16, 8..16].
+            let mut clear_d = RenderPassDescriptor::default();
+            let cc = &mut clear_d.color_attachments[0];
+            cc.texture = Some(target.clone());
+            cc.load_action = LoadAction::Clear;
+            cc.store_action = StoreAction::Store;
+            cc.clear_color = ClearColor::new(1.0, 0.0, 0.0, 1.0);
+            clear_d.render_area = Some([8, 12, 16, 10]);
+            let cb2 = queue.command_buffer().expect("a command buffer");
+            let mut enc2 = cb2
+                .render_command_encoder(&clear_d)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            enc2.set_render_pipeline_state(&state)
+                .expect("pipeline state");
+            enc2.set_vertex_buffer(Some(&positions), 0, 0)
+                .expect("positions");
+            enc2.set_vertex_buffer(Some(&colors), 0, 1)
+                .expect("colors");
+            enc2.set_scissor_rect(ScissorRect {
+                x: 8,
+                y: 8,
+                width: 8,
+                height: 8,
+            });
+            enc2.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0)
+                .expect("draw");
+            enc2.end_encoding();
+            run(name, &cb2);
+            let got_clear = read(&target, 0, 0, 4);
+            texels_are(name, "Clear ignores render_area", &got_clear, |x, y| {
+                if (8..16).contains(&x) && (8..16).contains(&y) {
+                    DRAWN
+                } else {
+                    CLEARED
+                }
+            });
+        });
+    }
+}
+
+#[test]
+fn scoped_render_area_validates_bounds_and_eligibility() {
+    use crate::pass::scoped_render_area;
+    let rect = |r: ash::vk::Rect2D| (r.offset.x, r.offset.y, r.extent.width, r.extent.height);
+    let full = (0i32, 0i32, 804u32, 1748u32);
+    // Valid sub-rectangle on eligible Load-only pass.
+    assert_eq!(
+        rect(scoped_render_area(
+            Some([100, 1600, 256, 128]),
+            [804, 1748],
+            true
+        )),
+        (100, 1600, 256, 128)
+    );
+    // Ineligible pass (Clear/DontCare/Resolve/StandIn) always falls back to full reach.
+    assert_eq!(
+        rect(scoped_render_area(
+            Some([100, 1600, 256, 128]),
+            [804, 1748],
+            false
+        )),
+        full
+    );
+    // None, empty, out-of-bounds, or overflowing hints fall back to full reach.
+    assert_eq!(rect(scoped_render_area(None, [804, 1748], true)), full);
+    assert_eq!(
+        rect(scoped_render_area(Some([0, 0, 0, 10]), [804, 1748], true)),
+        full
+    );
+    assert_eq!(
+        rect(scoped_render_area(Some([0, 0, 10, 0]), [804, 1748], true)),
+        full
+    );
+    assert_eq!(
+        rect(scoped_render_area(
+            Some([600, 0, 256, 128]),
+            [804, 1748],
+            true
+        )),
+        full
+    );
+    assert_eq!(
+        rect(scoped_render_area(
+            Some([u32::MAX, 0, 2, 2]),
+            [804, 1748],
+            true
+        )),
+        full
+    );
 }
