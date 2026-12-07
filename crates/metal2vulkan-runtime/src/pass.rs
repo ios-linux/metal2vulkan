@@ -447,6 +447,14 @@ pub struct RenderPassDescriptor {
     /// ([`RenderPassKind::SamplePositions`]): other positions at a sample count whose locations the
     /// device does not offer, or in a pass with a depth attachment. A draw whose fragment function interpolates at a sample in such a
     /// pass is not built either ([`DrawKind::SamplePositions`](crate::DrawKind::SamplePositions)).
+    /// Optional Vulkan `VkRenderingInfo::renderArea` hint `[x, y, width, height]` (`None` by
+    /// default).
+    ///
+    /// Applied only when the pass has at least one attachment, no resolves, no linear-plane
+    /// stand-ins, every active color/depth/stencil attachment uses [`LoadAction::Load`], and the
+    /// rectangle is non-empty and contained within the pass's Vulkan reach. Ignored on `Clear` or
+    /// `DontCare` passes so Metal's full-reach clear/discard semantics remain exact.
+    pub render_area: Option<[u32; 4]>,
     pub sample_positions: Vec<crate::SamplePosition>,
 }
 
@@ -769,6 +777,9 @@ pub(crate) struct Pass {
     /// The Vulkan render area, where the load, store and resolve operations act: `area` rounded up
     /// to [`REACH`] pixels a side, cut to the smallest attachment's level.
     pub(crate) reach: [u32; 2],
+    /// Effective Vulkan `VkRenderingInfo::renderArea`: `(0, 0, reach[0], reach[1])` by default, or
+    /// a validated caller-provided sub-rectangle on `Load`-only non-resolving non-stand-in passes.
+    pub(crate) render_area: vk::Rect2D,
     /// Every attachment's samples, one bit: the pass refuses attachments of two counts.
     pub(crate) samples: vk::SampleCountFlags,
     /// The layers every attachment and resolve renders from its own slice:
@@ -927,12 +938,8 @@ impl Pass {
         }
         let depth = self.depth.as_ref().map(|t| t.info(resumed));
         let stencil = self.stencil.as_ref().map(|t| t.info(resumed));
-        let [width, height] = self.reach;
         let mut info = vk::RenderingInfo::default()
-            .render_area(vk::Rect2D {
-                offset: vk::Offset2D { x: 0, y: 0 },
-                extent: vk::Extent2D { width, height },
-            })
+            .render_area(self.render_area)
             .layer_count(self.layers)
             .color_attachments(colors);
         if let Some(depth) = &depth {
@@ -1185,6 +1192,7 @@ impl Pass {
             stencil,
             area: [u32::MAX; 2],
             reach: [u32::MAX; 2],
+            render_area: vk::Rect2D::default(),
             samples: vk::SampleCountFlags::empty(),
             layers,
             resolving: any_resolve,
@@ -1260,6 +1268,16 @@ impl Pass {
             pass.area[axis] = area;
             pass.reach[axis] = area.next_multiple_of(REACH).min(level[axis]);
         }
+        let has_attachment = pass.targets().next().is_some();
+        let all_load = has_attachment
+            && (pass.colors.iter().flatten()).all(|t| t.load == vk::AttachmentLoadOp::LOAD)
+            && (pass.depth.as_ref()).is_none_or(|t| t.load == vk::AttachmentLoadOp::LOAD)
+            && (pass.stencil.as_ref()).is_none_or(|t| t.load == vk::AttachmentLoadOp::LOAD);
+        pass.render_area = scoped_render_area(
+            d.render_area,
+            pass.reach,
+            !mixed && !pass.resolving && all_load,
+        );
         pass.positions = crate::positions::check(
             core.sample_locations.as_ref(),
             &d.sample_positions,
@@ -1267,6 +1285,43 @@ impl Pass {
             pass.depth.is_some(),
         )?;
         Ok(pass)
+    }
+}
+
+/// Validates and returns the Vulkan `VkRenderingInfo::renderArea` for a pass whose full reach is
+/// `reach`. Uses `hint` only when `can_scope` is true (all active attachments use `LoadAction::Load`,
+/// no resolves, no linear-plane stand-ins) and `hint` is a non-empty sub-rectangle inside `reach`.
+pub(crate) fn scoped_render_area(
+    hint: Option<[u32; 4]>,
+    reach: [u32; 2],
+    can_scope: bool,
+) -> vk::Rect2D {
+    let full = vk::Rect2D {
+        offset: vk::Offset2D { x: 0, y: 0 },
+        extent: vk::Extent2D {
+            width: reach[0],
+            height: reach[1],
+        },
+    };
+    if !can_scope {
+        return full;
+    }
+    let Some([x, y, width, height]) = hint else {
+        return full;
+    };
+    let valid = width > 0
+        && height > 0
+        && x.checked_add(width).is_some_and(|x1| x1 <= reach[0])
+        && y.checked_add(height).is_some_and(|y1| y1 <= reach[1]);
+    if !valid {
+        return full;
+    }
+    let (Ok(ox), Ok(oy)) = (i32::try_from(x), i32::try_from(y)) else {
+        return full;
+    };
+    vk::Rect2D {
+        offset: vk::Offset2D { x: ox, y: oy },
+        extent: vk::Extent2D { width, height },
     }
 }
 

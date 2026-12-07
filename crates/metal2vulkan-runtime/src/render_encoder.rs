@@ -4500,9 +4500,20 @@ impl RenderCommandEncoder {
             (count, Some(scissor)) if at < count => *scissor,
             _ => [[0, 0], [0, 0]],
         };
+        let ra = self.pass.render_area;
+        let ra_x0 = ra.offset.x.max(0) as u32;
+        let ra_y0 = ra.offset.y.max(0) as u32;
+        let ra_bounds = [
+            [ra_x0, ra_x0.saturating_add(ra.extent.width)],
+            [ra_y0, ra_y0.saturating_add(ra.extent.height)],
+        ];
         [0, 1].map(|axis| {
-            let first = scissor[axis][0].max(pixels[axis][0]);
-            let end = scissor[axis][1].min(pixels[axis][1]);
+            let first = scissor[axis][0]
+                .max(pixels[axis][0])
+                .max(ra_bounds[axis][0]);
+            let end = scissor[axis][1]
+                .min(pixels[axis][1])
+                .min(ra_bounds[axis][1]);
             [first, end.max(first)]
         })
     }
