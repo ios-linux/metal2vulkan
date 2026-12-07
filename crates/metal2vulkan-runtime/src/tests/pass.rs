@@ -320,9 +320,10 @@ mod on_device {
                     .unwrap_or_else(|error| panic!("{name}: {error}"))
                     .end_encoding();
             }
-            // Each target was attached twice. Only its first lookup took the list lock.
-            assert_eq!(low.attachment_list_takes(), 1, "{name}: low");
-            assert_eq!(high.attachment_list_takes(), 1, "{name}: high");
+            // Each single-mip 2D color target reuses its compatible sampled view directly,
+            // taking the attachment list lock zero times across both passes.
+            assert_eq!(low.attachment_list_takes(), 0, "{name}: low");
+            assert_eq!(high.attachment_list_takes(), 0, "{name}: high");
             run(name, &cb);
             assert_eq!(read(&low, 0, 0, 4), filled(&[0, 0, 255, 255], 15), "{name}");
             assert_eq!(read(&high, 0, 0, 4), filled(&[0, 255, 0, 0], 15), "{name}");
