@@ -13,7 +13,7 @@
 
 use crate::device::{lock, Core};
 use crate::reaper::Free;
-use crate::texture::{Backing, TextureDescriptor};
+use crate::texture::{Backing, DerivedViewKey, TextureDescriptor};
 use crate::{PixelFormat, StorageMode, TextureSwizzleChannels, TextureType, TextureUsage};
 use ash::vk;
 use std::collections::{HashMap, VecDeque};
@@ -65,13 +65,14 @@ impl TexturePoolKey {
     }
 }
 
-/// Retired raw Vulkan image, backing place, and default views awaiting reuse or destruction.
+/// Retired raw Vulkan image, backing place, and default + derived views awaiting reuse or destruction.
 pub(crate) struct PooledTexture {
     pub(crate) key: TexturePoolKey,
     pub(crate) image: vk::Image,
     pub(crate) backing: Backing,
     pub(crate) bytes: u64,
     pub(crate) views: [Option<vk::ImageView>; 2],
+    pub(crate) derived_views: Vec<(DerivedViewKey, vk::ImageView)>,
     pub(crate) sampled_is_attachment: bool,
     pub(crate) feedback_hint: bool,
     parked_at: u64,
@@ -79,12 +80,14 @@ pub(crate) struct PooledTexture {
 
 impl PooledTexture {
     /// Packages retired raw handles for deferred pooling via [`Free::RecyclableTexture`].
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         key: TexturePoolKey,
         image: vk::Image,
         backing: Backing,
         bytes: u64,
         views: [Option<vk::ImageView>; 2],
+        derived_views: Vec<(DerivedViewKey, vk::ImageView)>,
         sampled_is_attachment: bool,
         feedback_hint: bool,
     ) -> Self {
@@ -94,6 +97,7 @@ impl PooledTexture {
             backing,
             bytes,
             views,
+            derived_views,
             sampled_is_attachment,
             feedback_hint,
             parked_at: 0,
@@ -126,6 +130,7 @@ impl PooledTexture {
     pub(crate) fn into_free(self) -> Free {
         Free::PooledTexture {
             views: self.views,
+            derived_views: self.derived_views.into_iter().map(|(_, v)| v).collect(),
             image: self.image,
             backing: self.backing,
         }
@@ -355,6 +360,7 @@ mod tests {
             Backing::InBlock,
             bytes,
             [Some(vk::ImageView::from_raw(id + 1000)), None],
+            Vec::new(),
             true,
             true,
         )
