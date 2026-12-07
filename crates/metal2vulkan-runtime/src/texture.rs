@@ -1314,10 +1314,9 @@ impl Drop for Image {
         let released = (self.released.get_mut())
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        let derived: Vec<(DerivedViewKey, vk::ImageView)> = (self.derived_views.get_mut())
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .drain(..)
-            .collect();
+        let derived: Vec<(DerivedViewKey, vk::ImageView)> = std::mem::take(
+            (self.derived_views.get_mut()).unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         let recyclable = !self.shadow
             && self.pool_key.is_some()
             && self.core.texture_pool.enabled();
