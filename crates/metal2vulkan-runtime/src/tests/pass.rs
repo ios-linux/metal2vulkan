@@ -1713,45 +1713,50 @@ mod on_device {
 #[test]
 fn scoped_render_area_validates_bounds_and_eligibility() {
     use crate::pass::scoped_render_area;
-    let full = ash::vk::Rect2D {
-        offset: ash::vk::Offset2D { x: 0, y: 0 },
-        extent: ash::vk::Extent2D {
-            width: 804,
-            height: 1748,
-        },
-    };
+    let rect = |r: ash::vk::Rect2D| (r.offset.x, r.offset.y, r.extent.width, r.extent.height);
+    let full = (0i32, 0i32, 804u32, 1748u32);
     // Valid sub-rectangle on eligible Load-only pass.
     assert_eq!(
-        scoped_render_area(Some([100, 1600, 256, 128]), [804, 1748], true),
-        ash::vk::Rect2D {
-            offset: ash::vk::Offset2D { x: 100, y: 1600 },
-            extent: ash::vk::Extent2D {
-                width: 256,
-                height: 128,
-            },
-        }
+        rect(scoped_render_area(
+            Some([100, 1600, 256, 128]),
+            [804, 1748],
+            true
+        )),
+        (100, 1600, 256, 128)
     );
     // Ineligible pass (Clear/DontCare/Resolve/StandIn) always falls back to full reach.
     assert_eq!(
-        scoped_render_area(Some([100, 1600, 256, 128]), [804, 1748], false),
+        rect(scoped_render_area(
+            Some([100, 1600, 256, 128]),
+            [804, 1748],
+            false
+        )),
         full
     );
     // None, empty, out-of-bounds, or overflowing hints fall back to full reach.
-    assert_eq!(scoped_render_area(None, [804, 1748], true), full);
+    assert_eq!(rect(scoped_render_area(None, [804, 1748], true)), full);
     assert_eq!(
-        scoped_render_area(Some([0, 0, 0, 10]), [804, 1748], true),
+        rect(scoped_render_area(Some([0, 0, 0, 10]), [804, 1748], true)),
         full
     );
     assert_eq!(
-        scoped_render_area(Some([0, 0, 10, 0]), [804, 1748], true),
+        rect(scoped_render_area(Some([0, 0, 10, 0]), [804, 1748], true)),
         full
     );
     assert_eq!(
-        scoped_render_area(Some([600, 0, 256, 128]), [804, 1748], true),
+        rect(scoped_render_area(
+            Some([600, 0, 256, 128]),
+            [804, 1748],
+            true
+        )),
         full
     );
     assert_eq!(
-        scoped_render_area(Some([u32::MAX, 0, 2, 2]), [804, 1748], true),
+        rect(scoped_render_area(
+            Some([u32::MAX, 0, 2, 2]),
+            [804, 1748],
+            true
+        )),
         full
     );
 }
