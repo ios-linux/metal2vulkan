@@ -4474,6 +4474,7 @@ impl Made {
     /// `image` is the device's, bound, of the plan's format, and has `usage`, the storage usage
     /// among it where the plan has a storage view or an sRGB twin's (`Plan::twin`), whose format
     /// the image lists.
+    #[allow(clippy::too_many_arguments)]
     unsafe fn views(
         &mut self,
         core: &Core,
