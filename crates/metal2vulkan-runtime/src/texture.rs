@@ -534,22 +534,51 @@ pub(crate) struct DerivedViewKey {
     usage: Option<vk::ImageUsageFlags>,
 }
 
+/// Parameters needed to lazily create a texture's or texture view's storage `VkImageView`
+/// on first storage use (`TextureObject::ensure_storage_view`).
+#[derive(Clone, Copy)]
+pub(crate) struct StorageViewSpec {
+    view_type: vk::ImageViewType,
+    format: vk::Format,
+    range: vk::ImageSubresourceRange,
+    usage: Option<vk::ImageUsageFlags>,
+}
+
+/// Computes the storage-view creation specification for an image of `shape`, `plan`, and `usage`,
+/// or `None` when the image has neither a direct storage view nor an sRGB UNORM twin.
+fn storage_view_spec(
+    shape: &Shape,
+    plan: &Plan,
+    usage: vk::ImageUsageFlags,
+) -> Option<StorageViewSpec> {
+    let own = plan.own_views(usage);
+    let twin = (plan.twin).map(|twin| (twin, Some(vk::ImageUsageFlags::STORAGE)));
+    let (format, view_usage) = plan.storage.then_some((plan.format, own)).or(twin)?;
+    Some(StorageViewSpec {
+        view_type: storage_view_type(shape.view_type),
+        format,
+        range: whole(vk::ImageAspectFlags::COLOR),
+        usage: view_usage,
+    })
+}
+
 /// A texture view's image views, which the reaper frees once the view is gone.
 struct Views {
     core: Arc<Core>,
     sampled: Option<vk::ImageView>,
-    storage: Option<vk::ImageView>,
+    storage: Mutex<Option<(vk::ImageView, bool)>>,
+    storage_spec: Option<StorageViewSpec>,
     owned_sampled: bool,
-    owned_storage: bool,
 }
 
 impl Drop for Views {
     fn drop(&mut self) {
+        let storage = lock(&self.storage).and_then(|(view, owned)| owned.then_some(view));
         (self.core.pool).release(
             &self.core,
             Free::Views([
                 self.owned_sampled.then_some(self.sampled).flatten(),
-                self.owned_storage.then_some(self.storage).flatten(),
+                storage,
             ]),
         );
     }
@@ -575,8 +604,11 @@ pub(crate) struct Image {
     /// [`crate::texture_pool::TexturePool`] after GPU retirement instead of being destroyed.
     pool_key: Option<TexturePoolKey>,
     /// The view of the storage-texture array's element, where shaders write it and the device
-    /// stores its format through a storage image without a format.
-    storage: Option<vk::ImageView>,
+    /// stores its format through a storage image without a format. Non-heap textures defer creating
+    /// this `VkImageView` until [`TextureObject::ensure_storage_view`] is called on first storage
+    /// use; `storage_spec` records whether the image supports a storage view and how to create it.
+    storage: Mutex<Option<vk::ImageView>>,
+    storage_spec: Option<StorageViewSpec>,
     /// Bounded cache of derived `VkImageView` handles created by `new_texture_view_with_swizzle`,
     /// destroyed via `Free::LevelViews` on `Image::drop` strictly before the `VkImage`.
     derived_views: Mutex<Vec<(DerivedViewKey, vk::ImageView)>>,
@@ -1207,7 +1239,8 @@ impl Image {
             sampled: None,
             sampled_is_attachment: false,
             pool_key: None,
-            storage: None,
+            storage: Mutex::new(None),
+            storage_spec: None,
             derived_views: Mutex::new(Vec::new()),
             home: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             attachment_reads: false,
@@ -1328,6 +1361,7 @@ impl Drop for Image {
                 .pool
                 .release_marked(&self.core, Free::LevelViews(extra), released);
         }
+        let storage = *lock(&self.storage);
         let free = match self.shadow {
             true => Free::Shadow {
                 image: self.image,
@@ -1341,14 +1375,14 @@ impl Drop for Image {
                         self.image,
                         self.backing,
                         self.bytes,
-                        [self.sampled, self.storage],
+                        [self.sampled, storage],
                         derived,
                         self.sampled_is_attachment,
                         self.feedback_hint.load(Ordering::Relaxed),
                     )))
                 }
                 _ => Free::Texture {
-                    views: [self.sampled, self.storage],
+                    views: [self.sampled, storage],
                     image: self.image,
                     backing: self.backing,
                 },
@@ -1948,12 +1982,13 @@ impl Device {
         let mut made = Made::default();
         // SAFETY: the image is the device's and bound (the caller's contract), of the plan's
         // format, and has the plan's usage.
-        let views = unsafe { made.views(core, image, &shape, &plan, plan.usage, 1) };
+        let views = unsafe { made.views(core, image, &shape, &plan, plan.usage, 1, false) };
         if views.is_err() {
             // SAFETY: nothing else holds the views; `made` holds no image.
             unsafe { made.destroy(core) };
         }
         let (sampled, storage, sampled_is_attachment) = views?;
+        let storage_spec = storage_view_spec(&shape, &plan, plan.usage);
         core.counters.rise(Gauge::Textures);
         let image = Arc::new(Image {
             core: Arc::clone(core),
@@ -1963,7 +1998,8 @@ impl Device {
             sampled,
             sampled_is_attachment,
             pool_key: None,
-            storage,
+            storage: Mutex::new(storage),
+            storage_spec,
             derived_views: Mutex::new(Vec::new()),
             home: plan.home,
             attachment_reads: false,
@@ -2297,6 +2333,12 @@ impl Device {
             Placement::new(heap, at, at.saturating_add(bytes), Some(moved))
         });
         let unmoved = place.as_ref().is_some_and(|place| place.unmoved());
+        let image_usage = match (laid_over, resolved) {
+            (true, true) => plan.usage | vk::ImageUsageFlags::COLOR_ATTACHMENT,
+            (true, false) => plan.usage,
+            (false, _) => plan.image_usage(),
+        };
+        let storage_spec = storage_view_spec(&shape, &plan, image_usage);
         let image = Arc::new(Image {
             core: Arc::clone(core),
             image,
@@ -2308,7 +2350,8 @@ impl Device {
                 matches!(backing, Backing::Placed(_) | Backing::Own(_, _, 0))
                     && bytes <= MAX_ENTRY_BYTES
             }),
-            storage,
+            storage: Mutex::new(storage),
+            storage_spec,
             derived_views: Mutex::new(recycled_derived_views),
             home,
             attachment_reads,
@@ -2319,11 +2362,7 @@ impl Device {
             format: plan.format,
             // A linear image in place takes the attachment usage for its resolves where they stay
             // within reach.
-            usage: match (laid_over, resolved) {
-                (true, true) => plan.usage | vk::ImageUsageFlags::COLOR_ATTACHMENT,
-                (true, false) => plan.usage,
-                (false, _) => plan.image_usage(),
-            },
+            usage: image_usage,
             view_formats: plan.view_formats.clone(),
             cube: plan.cube,
             stand_ins: None,
@@ -4142,6 +4181,7 @@ impl Made {
         bind: Bind,
     ) -> Result<Objects, Unmade> {
         let device = &core.device;
+        let eager_storage = matches!(bind, Bind::Heap { .. });
         let mut list = plan.format_list();
         let info = image_info(d, shape, plan, &mut list);
         let mut external = vk::ExternalMemoryImageCreateInfo::default();
@@ -4283,8 +4323,9 @@ impl Made {
                 bound.map_err(Error::vulkan("vkBindImageMemory"))?;
                 // SAFETY: the image is bound, of the plan's format, and has `info`'s usage.
                 let usage = info.usage;
-                let (sampled, storage, sampled_is_attachment) =
-                    unsafe { self.views(core, image, shape, plan, usage, d.mipmap_level_count) }?;
+                let (sampled, storage, sampled_is_attachment) = unsafe {
+                    self.views(core, image, shape, plan, usage, d.mipmap_level_count, false)
+                }?;
                 return Ok((
                     image,
                     Backing::Import(memory, requirements.size),
@@ -4403,8 +4444,17 @@ impl Made {
         bound.map_err(Error::vulkan("vkBindImageMemory"))?;
         // SAFETY: the image is bound, of the plan's format, and has `info`'s usage.
         let usage = info.usage;
-        let (sampled, storage, sampled_is_attachment) =
-            unsafe { self.views(core, image, shape, plan, usage, d.mipmap_level_count) }?;
+        let (sampled, storage, sampled_is_attachment) = unsafe {
+            self.views(
+                core,
+                image,
+                shape,
+                plan,
+                usage,
+                d.mipmap_level_count,
+                eager_storage,
+            )
+        }?;
         Ok((
             image,
             backing,
@@ -4424,6 +4474,7 @@ impl Made {
     /// `image` is the device's, bound, of the plan's format, and has `usage`, the storage usage
     /// among it where the plan has a storage view or an sRGB twin's (`Plan::twin`), whose format
     /// the image lists.
+    #[allow(clippy::too_many_arguments)]
     unsafe fn views(
         &mut self,
         core: &Core,
@@ -4432,6 +4483,7 @@ impl Made {
         plan: &Plan,
         usage: vk::ImageUsageFlags,
         mip_levels: u32,
+        eager_storage: bool,
     ) -> Result<(Option<vk::ImageView>, Option<vk::ImageView>, bool), Error> {
         let own = plan.own_views(usage);
         let single_2d =
@@ -4479,16 +4531,21 @@ impl Made {
                     && effective_usage.intersects(renders)
         );
         // An sRGB texture's storage view is its UNORM twin's, of the storage usage alone.
-        let twin = (plan.twin).map(|twin| (twin, Some(vk::ImageUsageFlags::STORAGE)));
-        let storage = match plan.storage.then_some((plan.format, own)).or(twin) {
-            Some(format) => Some(view(
-                storage_view_type(shape.view_type),
-                format,
-                vk::ComponentMapping::default(),
-                vk::ImageAspectFlags::COLOR,
-                false,
-            )?),
-            None => None,
+        // Non-heap textures defer creating this view until `TextureObject::ensure_storage_view`
+        // is called on first storage use, avoiding eager `vkCreateImageView` contention.
+        let storage = if eager_storage {
+            match storage_view_spec(shape, plan, usage) {
+                Some(spec) => Some(view(
+                    spec.view_type,
+                    (spec.format, spec.usage),
+                    vk::ComponentMapping::default(),
+                    spec.range.aspect_mask,
+                    false,
+                )?),
+                None => None,
+            }
+        } else {
+            None
         };
         Ok((sampled, storage, sampled_is_attachment))
     }
@@ -5134,8 +5191,8 @@ impl TextureInner {
     /// in the storage texel-buffer array.
     fn stores(&self) -> bool {
         match (&self.view, &self.body) {
-            (Some(view), _) => view.views.storage.is_some(),
-            (None, Body::Image(image)) => image.storage.is_some(),
+            (Some(view), _) => view.views.storage_spec.is_some(),
+            (None, Body::Image(image)) => image.storage_spec.is_some(),
             (None, Body::Texels(texels)) => texels.elements[1],
         }
     }
@@ -5143,7 +5200,7 @@ impl TextureInner {
     /// For the device tests: whether its image has a storage view, its home general.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) fn has_storage_view(&self) -> bool {
-        self.imaged().storage.is_some()
+        self.imaged().storage_spec.is_some()
     }
 
     /// For the device tests: its image's usage.
@@ -5438,7 +5495,7 @@ impl Texture {
             && !image.surface();
         // An 8-bit sRGB texture's storage view is its UNORM twin's, not of its own format.
         let root = (inner.view.as_ref()).map_or(inner, |view| &view.parent);
-        let extended = plan.storage && (image.storage.is_none() || root.twin.is_some());
+        let extended = plan.storage && (image.storage_spec.is_none() || root.twin.is_some());
         // An 8-bit sRGB view's storage view is its UNORM twin's, where the image lists the twin
         // and takes the storage usage (`Plan`'s `twin`).
         let profile = inner.core.translator.profile();
@@ -5506,7 +5563,22 @@ impl Texture {
                 vk::ImageUsageFlags::empty()
             };
         let sampled = (plan.sampled).map(|(components, aspect)| (components, aspect, sampled_role));
-        let storage = (plan.storage || twin.is_some()).then_some((
+        let storage_spec = (plan.storage || twin.is_some()).then(|| {
+            let (format, usage) = match twin {
+                Some(twin) => (twin, Some(vk::ImageUsageFlags::STORAGE)),
+                None => (
+                    plan.format,
+                    views_usage.map(|usage| usage & vk::ImageUsageFlags::STORAGE),
+                ),
+            };
+            StorageViewSpec {
+                view_type: storage_view_type(shape.view_type),
+                format,
+                range: range(vk::ImageAspectFlags::COLOR),
+                usage,
+            }
+        });
+        let storage_eager = (inner.heap.is_some() && storage_spec.is_some()).then_some((
             vk::ComponentMapping::default(),
             vk::ImageAspectFlags::COLOR,
             vk::ImageUsageFlags::STORAGE,
@@ -5514,9 +5586,9 @@ impl Texture {
         let mut views = Views {
             core: Arc::clone(core),
             sampled: None,
-            storage: None,
+            storage: Mutex::new(None),
+            storage_spec,
             owned_sampled: false,
-            owned_storage: false,
         };
         let mut made = || {
             if let Some(spec) = sampled {
@@ -5524,17 +5596,16 @@ impl Texture {
                 views.sampled = Some(view);
                 views.owned_sampled = owned;
             }
-            if let Some(spec) = storage {
+            if let Some(spec) = storage_eager {
                 let (view, owned) = make(spec)?;
-                views.storage = Some(view);
-                views.owned_storage = owned;
+                *lock(&views.storage) = Some((view, owned));
             }
             Ok::<_, Error>(())
         };
         let made = made();
         // The textures gauge counts the view from here; the reaper's free of its views lowers it.
         core.counters.rise(Gauge::Textures);
-        let (sampled, storage) = (views.sampled, views.storage);
+        let (sampled, storage) = (views.sampled, lock(&views.storage).map(|(view, _)| view));
         // A failed view's image views go to the reaper as `views` drops, and so do they where the
         // view is refused its index.
         made?;
@@ -6119,7 +6190,7 @@ pub(crate) trait TextureObject {
     fn has_storage(&self) -> bool {
         self.object()
             .image_of()
-            .is_some_and(|image| image.storage.is_some())
+            .is_some_and(|image| image.storage_spec.is_some())
     }
 
     /// Whether the underlying root image is a single-mip, single-layer 2D (or 2D multisample) image.
@@ -7001,6 +7072,78 @@ pub(crate) trait TextureObject {
     ///
     /// Err: [`Limit::LevelElements`] where every run is held, or it has more levels than a run;
     /// [`Error::Vulkan`] where a view cannot be made.
+    /// Materializes a deferred storage `VkImageView` on first storage use and writes it into
+    /// descriptor set 1's `STORAGE_BINDING` at this texture's index.
+    fn ensure_storage_view(&self) -> Result<(), Error> {
+        let inner = self.object();
+        let Some((index, _)) = inner.index else {
+            return Ok(());
+        };
+        if let Some(view) = &inner.view {
+            let Some(spec) = view.views.storage_spec else {
+                return Ok(());
+            };
+            let mut slot = lock(&view.views.storage);
+            if slot.is_some() {
+                return Ok(());
+            }
+            let imaged = inner.imaged();
+            // SAFETY: the image is bound, lists `spec.format`, has `spec.usage`, and holds
+            // `spec.range` (checked at `new_texture_view_with_swizzle`).
+            let (handle, owned) = unsafe {
+                imaged.cached_view(
+                    spec.view_type,
+                    spec.format,
+                    vk::ComponentMapping::default(),
+                    spec.range,
+                    spec.usage,
+                )
+            }?;
+            *slot = Some((handle, owned));
+            // SAFETY: `inner` owns `index`, `handle` is live until `Views`/`Image` drop, and
+            // `STORAGE_BINDING` is update-after-bind.
+            unsafe {
+                inner
+                    .core
+                    .arrays
+                    .update_storage_view(&inner.core.device, index, handle);
+            }
+            return Ok(());
+        }
+        if let Body::Image(image) = &inner.body {
+            let Some(spec) = image.storage_spec else {
+                return Ok(());
+            };
+            let mut slot = lock(&image.storage);
+            if slot.is_some() {
+                return Ok(());
+            }
+            // SAFETY: `image` is bound, lists `spec.format`, has `spec.usage`, and holds
+            // `spec.range` (checked at image creation).
+            let handle = unsafe {
+                image_view(
+                    &inner.core,
+                    image.image,
+                    spec.view_type,
+                    spec.format,
+                    vk::ComponentMapping::default(),
+                    spec.range,
+                    spec.usage,
+                )
+            }?;
+            *slot = Some(handle);
+            // SAFETY: `inner` owns `index`, `handle` is live until `Image` drops, and
+            // `STORAGE_BINDING` is update-after-bind.
+            unsafe {
+                inner
+                    .core
+                    .arrays
+                    .update_storage_view(&inner.core.device, index, handle);
+            }
+        }
+        Ok(())
+    }
+
     fn hold_levels(&self) -> Result<(), Error> {
         let inner = self.object();
         let levels = inner.descriptor.mipmap_level_count;
@@ -7841,7 +7984,8 @@ impl Device {
         let mut views = Made::default();
         // SAFETY: the image is the device's and bound, of the plan's format or mutable with it
         // listed, with the plan's usage and more, which the plan's format's features hold.
-        let made_views = unsafe { views.views(core, made.image, &shape, &plan, made.usage, 1) };
+        let made_views =
+            unsafe { views.views(core, made.image, &shape, &plan, made.usage, 1, false) };
         let (sampled, storage, sampled_is_attachment) = match made_views {
             Ok(made_views) => made_views,
             Err(error) => {
@@ -7854,6 +7998,7 @@ impl Device {
                 return Err(error);
             }
         };
+        let storage_spec = storage_view_spec(&shape, &plan, made.usage);
         core.counters.rise(Gauge::Textures);
         let home = vk::ImageLayout::GENERAL;
         let general = made.d3d11;
@@ -7883,7 +8028,8 @@ impl Device {
             sampled,
             sampled_is_attachment: sampled_is_attachment && made.format == plan.format,
             pool_key: None,
-            storage,
+            storage: Mutex::new(storage),
+            storage_spec,
             derived_views: Mutex::new(Vec::new()),
             home,
             attachment_reads: looped || shadowing.is_some(),

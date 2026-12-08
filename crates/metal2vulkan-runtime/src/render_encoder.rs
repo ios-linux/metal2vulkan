@@ -365,7 +365,12 @@ impl Facts {
             let formatless = draws.formatless.contains(&(table, slot));
             let unstored = match tables[table].texture(slot) {
                 Some(texture) if stored => {
-                    texture.storage_gap(formatless && access.writes(), formatless && read)
+                    let gap =
+                        texture.storage_gap(formatless && access.writes(), formatless && read);
+                    if gap.is_none() {
+                        texture.ensure_storage_view()?;
+                    }
+                    gap
                 }
                 _ => None,
             };
@@ -2723,8 +2728,13 @@ impl RenderCommandEncoder {
         let declared = &mut self.declared;
         declared.held |= held;
         declared.host_write |= access.writes() && host;
-        if access.writes() && declared.unstored_write.is_none() {
-            declared.unstored_write = unstored;
+        if access.writes() {
+            if let Resource::Texture(texture) = resource {
+                texture.ensure_storage_view()?;
+            }
+            if declared.unstored_write.is_none() {
+                declared.unstored_write = unstored;
+            }
         }
         match (declared.each.iter_mut()).find(|(each, ..)| *each == id) {
             Some((_, each, ..)) => *each = merge(*each, access),
