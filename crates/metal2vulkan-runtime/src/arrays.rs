@@ -867,6 +867,25 @@ impl Arrays {
         counters.fall(Gauge::LevelElements);
     }
 
+    /// Writes `view` into the storage-texture array element at `index`, in the general layout,
+    /// for a texture whose storage view was deferred until its first storage use.
+    ///
+    /// # Safety
+    ///
+    /// `index` is currently owned by the texture, no pending work reads its storage element, and
+    /// `view` is live and of `device` whenever work uses it.
+    pub(crate) unsafe fn update_storage_view(
+        &self,
+        device: &ash::Device,
+        index: u32,
+        view: vk::ImageView,
+    ) {
+        let _grants = lock(&self.grants);
+        // SAFETY: the caller's contract; the texture owns `index`, the grants lock serializes
+        // updates to `self.set`, and `STORAGE_BINDING` is update-after-bind.
+        unsafe { self.write_storage(device, index, &[view]) };
+    }
+
     /// Writes `views` at the storage-texture array's elements from `first`, in the general layout,
     /// a null descriptor where a view is null.
     ///
