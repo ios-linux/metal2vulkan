@@ -536,7 +536,7 @@ pub(crate) struct DerivedViewKey {
 
 /// Parameters needed to lazily create a texture's or texture view's storage `VkImageView`
 /// on first storage use (`TextureObject::ensure_storage_view`).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub(crate) struct StorageViewSpec {
     view_type: vk::ImageViewType,
     format: vk::Format,
