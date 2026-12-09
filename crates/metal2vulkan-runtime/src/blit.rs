@@ -153,7 +153,7 @@ enum PendingBlit {
     CopyBuffer {
         src: vk::Buffer,
         dst: vk::Buffer,
-        region: vk::BufferCopy,
+        regions: Vec<vk::BufferCopy>,
     },
     FillBuffer {
         buffer: vk::Buffer,
@@ -178,7 +178,7 @@ enum PendingBlit {
         src_layout: vk::ImageLayout,
         dst: vk::Image,
         dst_layout: vk::ImageLayout,
-        region: vk::ImageCopy,
+        regions: Vec<vk::ImageCopy>,
     },
 }
 
@@ -476,8 +476,8 @@ impl BlitCommandEncoder {
         unsafe {
             for op in self.batch.ops.drain(..) {
                 match op {
-                    PendingBlit::CopyBuffer { src, dst, region } => {
-                        device.cmd_copy_buffer(command, src, dst, &[region]);
+                    PendingBlit::CopyBuffer { src, dst, regions } => {
+                        device.cmd_copy_buffer(command, src, dst, &regions);
                     }
                     PendingBlit::FillBuffer {
                         buffer,
@@ -508,7 +508,7 @@ impl BlitCommandEncoder {
                         src_layout,
                         dst,
                         dst_layout,
-                        region,
+                        regions,
                     } => {
                         device.cmd_copy_image(
                             command,
@@ -516,7 +516,7 @@ impl BlitCommandEncoder {
                             src_layout,
                             dst,
                             dst_layout,
-                            &[region],
+                            &regions,
                         );
                     }
                 }
@@ -671,13 +671,34 @@ impl BlitCommandEncoder {
             }
             self.batch.record_tex(source, copy.from, copy.aspect, read, (away_src, back_src), false);
             self.batch.record_tex(destination, copy.to, copy.aspect, write, (away_dst, back_dst), true);
-            self.batch.ops.push(PendingBlit::CopyImage {
-                src: source.image(),
-                src_layout: source.copy_layout(read),
-                dst: destination.image(),
-                dst_layout: destination.copy_layout(write),
-                region,
-            });
+            let src_img = source.image();
+            let src_lay = source.copy_layout(read);
+            let dst_img = destination.image();
+            let dst_lay = destination.copy_layout(write);
+            match self.batch.ops.last_mut() {
+                Some(PendingBlit::CopyImage {
+                    src,
+                    src_layout,
+                    dst,
+                    dst_layout,
+                    regions,
+                }) if *src == src_img
+                    && *src_layout == src_lay
+                    && *dst == dst_img
+                    && *dst_layout == dst_lay =>
+                {
+                    regions.push(region);
+                }
+                _ => {
+                    self.batch.ops.push(PendingBlit::CopyImage {
+                        src: src_img,
+                        src_layout: src_lay,
+                        dst: dst_img,
+                        dst_layout: dst_lay,
+                        regions: vec![region],
+                    });
+                }
+            }
             return Ok(());
         }
         let (core, building) = self.parts();
@@ -960,11 +981,20 @@ impl BlitCommandEncoder {
         }
         self.batch.record_buf(source, src_span, false);
         self.batch.record_buf(destination, dst_span, true);
-        self.batch.ops.push(PendingBlit::CopyBuffer {
-            src: from.buffer,
-            dst: to.buffer,
-            region,
-        });
+        match self.batch.ops.last_mut() {
+            Some(PendingBlit::CopyBuffer { src, dst, regions })
+                if *src == from.buffer && *dst == to.buffer =>
+            {
+                regions.push(region);
+            }
+            _ => {
+                self.batch.ops.push(PendingBlit::CopyBuffer {
+                    src: from.buffer,
+                    dst: to.buffer,
+                    regions: vec![region],
+                });
+            }
+        }
         Ok(())
     }
 
@@ -1156,21 +1186,46 @@ impl BlitCommandEncoder {
                 (away_one, back_one),
                 into_image,
             );
-            self.batch.ops.push(if into_image {
-                PendingBlit::CopyBufferToImage {
-                    buffer: vk_buffer,
-                    image: texture.image(),
-                    layout: named,
-                    regions,
+            let tex_img = texture.image();
+            if into_image {
+                match self.batch.ops.last_mut() {
+                    Some(PendingBlit::CopyBufferToImage {
+                        buffer,
+                        image,
+                        layout,
+                        regions: existing,
+                    }) if *buffer == vk_buffer && *image == tex_img && *layout == named => {
+                        existing.extend(regions);
+                    }
+                    _ => {
+                        self.batch.ops.push(PendingBlit::CopyBufferToImage {
+                            buffer: vk_buffer,
+                            image: tex_img,
+                            layout: named,
+                            regions,
+                        });
+                    }
                 }
             } else {
-                PendingBlit::CopyImageToBuffer {
-                    image: texture.image(),
-                    layout: named,
-                    buffer: vk_buffer,
-                    regions,
+                match self.batch.ops.last_mut() {
+                    Some(PendingBlit::CopyImageToBuffer {
+                        image,
+                        layout,
+                        buffer,
+                        regions: existing,
+                    }) if *image == tex_img && *layout == named && *buffer == vk_buffer => {
+                        existing.extend(regions);
+                    }
+                    _ => {
+                        self.batch.ops.push(PendingBlit::CopyImageToBuffer {
+                            image: tex_img,
+                            layout: named,
+                            buffer: vk_buffer,
+                            regions,
+                        });
+                    }
                 }
-            });
+            }
             return Ok(());
         }
         self.flush_batch();

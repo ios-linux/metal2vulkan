@@ -1577,9 +1577,16 @@ impl Building {
             away
         };
         let earlier = [record::memory_barrier(Reach::Commands)];
-        let dependency = vk::DependencyInfo::default()
-            .memory_barriers(&earlier)
-            .image_memory_barriers(images);
+        // When opening a command buffer with no prior closing barrier to join (`!joined_closing && !bare`),
+        // every earlier command buffer on the queue already ended with a full `Reach::Commands` barrier,
+        // so only the image layout transitions in `images` are needed (avoids a redundant global stall).
+        let dependency = if joined_closing || bare {
+            vk::DependencyInfo::default()
+                .memory_barriers(&earlier)
+                .image_memory_barriers(images)
+        } else {
+            vk::DependencyInfo::default().image_memory_barriers(images)
+        };
         // SAFETY: the caller's contract; a joined move starts where the prior blit or render pass
         // left it.
         unsafe { (self.device.core().device).cmd_pipeline_barrier2(command, &dependency) };
