@@ -376,6 +376,10 @@ pub(crate) enum Metric {
     D3d11PlaneSubmissions,
     /// [`Metrics::d3d11_plane_parts`].
     D3d11PlaneParts,
+    /// [`Metrics::fresh_host_textures`].
+    FreshHostTextures,
+    /// [`Metrics::unpublished_textures_staged`].
+    UnpublishedTexturesStaged,
     /// [`Metrics::surfaces_in_place`].
     SurfacesInPlace,
     /// [`Metrics::surfaces_copied`].
@@ -572,6 +576,8 @@ const METRIC_ORDER: [Metric; METRICS] = [
     Metric::ExternalReleases,
     Metric::D3d11PlaneSubmissions,
     Metric::D3d11PlaneParts,
+    Metric::FreshHostTextures,
+    Metric::UnpublishedTexturesStaged,
     Metric::SurfacesInPlace,
     Metric::SurfacesCopied,
     Metric::SurfaceReleaseWaits,
@@ -1301,6 +1307,8 @@ struct Atomics {
     external_releases: AtomicU64,
     d3d11_plane_submissions: AtomicU64,
     d3d11_plane_parts: AtomicU64,
+    fresh_host_textures: AtomicU64,
+    unpublished_textures_staged: AtomicU64,
     surfaces_in_place: AtomicU64,
     surfaces_copied: AtomicU64,
     textures_in_place_over_imports: AtomicU64,
@@ -1611,6 +1619,8 @@ impl Counters {
             Metric::ExternalReleases => &a.external_releases,
             Metric::D3d11PlaneSubmissions => &a.d3d11_plane_submissions,
             Metric::D3d11PlaneParts => &a.d3d11_plane_parts,
+            Metric::FreshHostTextures => &a.fresh_host_textures,
+            Metric::UnpublishedTexturesStaged => &a.unpublished_textures_staged,
             Metric::SurfacesInPlace => &a.surfaces_in_place,
             Metric::SurfacesCopied => &a.surfaces_copied,
             Metric::SurfaceReleaseWaits => &a.surface_release_waits,
@@ -3161,6 +3171,8 @@ impl Counters {
             external_releases: a.external_releases.load(Relaxed),
             d3d11_plane_submissions: a.d3d11_plane_submissions.load(Relaxed),
             d3d11_plane_parts: a.d3d11_plane_parts.load(Relaxed),
+            fresh_host_textures: a.fresh_host_textures.load(Relaxed),
+            unpublished_textures_staged: a.unpublished_textures_staged.load(Relaxed),
             surfaces_in_place: a.surfaces_in_place.load(Relaxed),
             surfaces_copied: a.surfaces_copied.load(Relaxed),
             textures_in_place_over_imports: a.textures_in_place_over_imports.load(Relaxed),
@@ -4877,6 +4889,10 @@ pub struct Metrics {
     /// ([`Device::new_exported_surface`](crate::Device::new_exported_surface),
     /// [`SurfaceForm::InPlace`](crate::SurfaceForm::InPlace)).
     pub surfaces_in_place: u64,
+    /// Unpublished host-imported planes successfully initialized in place.
+    pub fresh_host_textures: u64,
+    /// Unpublished planes created with a copy-backed image.
+    pub unpublished_textures_staged: u64,
     /// Surfaces made in the copy form
     /// ([`Device::new_exported_surface`](crate::Device::new_exported_surface),
     /// [`SurfaceForm::Copy`](crate::SurfaceForm::Copy)).

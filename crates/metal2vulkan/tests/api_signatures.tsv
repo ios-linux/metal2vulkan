@@ -1684,6 +1684,7 @@ field	metal2vulkan-runtime::Metrics.first_use_wait_nanos	pub first_use_wait_nano
 field	metal2vulkan-runtime::Metrics.first_use_waits	pub first_use_waits: u64
 field	metal2vulkan-runtime::Metrics.fragment_lowering_nanos	pub fragment_lowering_nanos: u64
 field	metal2vulkan-runtime::Metrics.fragment_lowerings	pub fragment_lowerings: u64
+field	metal2vulkan-runtime::Metrics.fresh_host_textures	pub fresh_host_textures: u64
 field	metal2vulkan-runtime::Metrics.front_libraries_found	pub front_libraries_found: u64
 field	metal2vulkan-runtime::Metrics.front_libraries_made	pub front_libraries_made: u64
 field	metal2vulkan-runtime::Metrics.front_library_max_nanos	pub front_library_max_nanos: u64
@@ -1945,6 +1946,7 @@ field	metal2vulkan-runtime::Metrics.two_plane_contents	pub two_plane_contents: u
 field	metal2vulkan-runtime::Metrics.two_plane_launches	pub two_plane_launches: u64
 field	metal2vulkan-runtime::Metrics.unfreed_bytes_max	pub unfreed_bytes_max: u64
 field	metal2vulkan-runtime::Metrics.unordered_fetch_draws	pub unordered_fetch_draws: u64
+field	metal2vulkan-runtime::Metrics.unpublished_textures_staged	pub unpublished_textures_staged: u64
 field	metal2vulkan-runtime::Metrics.unslotted_attachment_reads	pub unslotted_attachment_reads: u64
 field	metal2vulkan-runtime::Metrics.untimed_command_buffers	pub untimed_command_buffers: u64
 field	metal2vulkan-runtime::Metrics.upload_barriers	pub upload_barriers: u64
@@ -6621,6 +6623,7 @@ method	metal2vulkan-runtime::Texture::did_modify_data	pub fn did_modify_data(&se
 method	metal2vulkan-runtime::Texture::drawable_acquired	pub unsafe fn drawable_acquired(&self) -> Result<(), Error>
 method	metal2vulkan-runtime::Texture::get_bytes	pub fn get_bytes(&self, bytes: &mut [u8], bytes_per_row: u64, bytes_per_image: u64, region: Region, level: u32, slice: u32) -> Result<(), Error>
 method	metal2vulkan-runtime::Texture::gpu_resource_id	pub fn gpu_resource_id(&self) -> ResourceId
+method	metal2vulkan-runtime::Texture::host_reads	pub fn host_reads(&self) -> bool
 method	metal2vulkan-runtime::Texture::new_texture_view	pub fn new_texture_view(&self, pixel_format: PixelFormat, texture_type: TextureType, levels: Range<u32>, slices: Range<u32>, index: Option<u32>) -> Result<Texture, Error>
 method	metal2vulkan-runtime::Texture::new_texture_view_with_swizzle	pub fn new_texture_view_with_swizzle(&self, pixel_format: PixelFormat, texture_type: TextureType, levels: Range<u32>, slices: Range<u32>, swizzle: TextureSwizzleChannels, index: Option<u32>) -> Result<Texture, Error>
 method	metal2vulkan-runtime::Texture::precision_note	pub fn precision_note(&self) -> Option<PrecisionNote>

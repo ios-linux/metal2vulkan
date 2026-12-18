@@ -3291,6 +3291,9 @@ impl Device {
             // Finish the only discarding UNDEFINED -> GENERAL layout transition before the caller
             // initializes and publishes the host pages.
             core.done.wait(core, core.work.flush())?;
+            core.counters.count(Metric::FreshHostTextures);
+        } else if fresh && !laid_over {
+            core.counters.count(Metric::UnpublishedTexturesStaged);
         }
         drop(fenced);
         // Over a Managed buffer's device copy, its buffer keeps what Metal's Managed events owe it
@@ -8128,6 +8131,12 @@ impl Texture {
     /// ID written into bytes.
     pub fn gpu_resource_id(&self) -> ResourceId {
         TextureObject::gpu_resource_id(self)
+    }
+
+    /// Whether the host reads the GPU's writes to this texture directly in place over a Shared
+    /// buffer with no staging copy.
+    pub fn host_reads(&self) -> bool {
+        TextureObject::host_reads(self)
     }
 
     /// `textureType`, `pixelFormat`, `width` and the rest, as made. A view's `usage` is its base

@@ -130,6 +130,7 @@ pub(crate) const UNSEEN_JOINS: usize = 4;
 /// `held`, `unseen` of them joined since the queue's last retirement: only while the sum with its
 /// own stays within [`GROUP_RUN`] and fewer than [`UNSEEN_JOINS`] joined unseen. Else the group
 /// goes first and the command buffer leads the next.
+#[cfg(test)]
 pub(crate) fn joins(held: u64, unseen: usize, run: Option<u64>) -> bool {
     joins_within(held, unseen, run, GROUP_RUN)
 }
@@ -141,6 +142,7 @@ pub(crate) fn joins_within(held: u64, unseen: usize, run: Option<u64>, limit: u6
 /// Whether a group of `members` command buffers goes member by member as it is sent, its queue's
 /// expected run being `run` then: where the members' expected runs, summed at that run, pass
 /// [`GROUP_RUN`], or the run is not known. One member is one submission either way.
+#[cfg(test)]
 pub(crate) fn apart(members: u64, run: Option<u64>) -> bool {
     apart_within(members, run, GROUP_RUN)
 }
