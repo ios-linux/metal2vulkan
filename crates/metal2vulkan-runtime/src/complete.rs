@@ -46,6 +46,10 @@ use std::time::{Duration, Instant};
 /// or a recording that failed for want of memory waits for the block-maker thread's frees before
 /// its retry (`crate::submit`, `crate::record`).
 pub(crate) const LOSS_POLL: Duration = Duration::from_millis(100);
+/// Bounded poll period for single-semaphore GPU waits on CPU Vulkan ICDs (e.g. Lavapipe),
+/// avoiding Mesa's `VK_SEMAPHORE_WAIT_ANY_BIT` multi-semaphore `pthread_cond_timedwait` spin loop
+/// while waking immediately on GPU progress completions and within <=20 ms on host-side changes.
+const CPU_SINGLE_WAIT_POLL: Duration = Duration::from_millis(20);
 
 /// Calls `wait`, a host wait on what the GPU has pending, again until it succeeds or the driver
 /// answers it `VK_ERROR_DEVICE_LOST`, after which nothing is pending (Lost Device: "a return value
@@ -137,8 +141,8 @@ enum Waiting {
     /// On the host, for a change of the state.
     Host,
     /// On the GPU; `progress` where it waits for the progress semaphore too, so that more work in
-    /// flight needs no wake.
-    Gpu { progress: bool },
+    /// flight needs no wake, and `single` when waiting on `progress` alone with a bounded timeout.
+    Gpu { progress: bool, single: bool },
 }
 
 struct Retiree {
@@ -408,7 +412,7 @@ impl Done {
                 lock(&self.step)
             ),
             Waiting::Host => "on the host, for a change of the completion side's state".to_owned(),
-            Waiting::Gpu { progress } => format!(
+            Waiting::Gpu { progress, .. } => format!(
                 "on the GPU, for any of the values {:?} ({} the progress semaphore's first, then \
                  the watched events', the wake semaphore's last), the wake semaphore's counter {}",
                 state.waits_for,
@@ -447,7 +451,8 @@ impl Done {
     fn wake(&self, state: &mut DoneState, core: &Core, flight_only: bool) {
         match state.waiting {
             Waiting::Not => return,
-            Waiting::Gpu { progress: true } if flight_only && !state.owed => return,
+            Waiting::Gpu { progress: true, .. } if flight_only && !state.owed => return,
+            Waiting::Gpu { single: true, .. } => return,
             Waiting::Host => self.changed.notify_one(),
             Waiting::Gpu { .. } => {
                 state.woken += 1;
@@ -872,6 +877,9 @@ pub(crate) fn run(core: Arc<Core>) {
     // group's submission whose gap was counted (`Metrics::held_start_gap_nanos`).
     let mut last_end: Option<u64> = None;
     let mut gapped = 0;
+    // Latest host time a round retired an untimed command buffer (`disable_timestamps`), used
+    // with each retiree's `kernel_start` to estimate per-CB run time for `QueueInner::ran`.
+    let mut last_untimed_seen: u64 = 0;
     // The GPU runs of the members of a group sent member by member that retired before its last,
     // in their order, with their queues: each feeds its queue's expected run as the last retires
     // (`Completion::expects`). No other submission's retirees come between, its values being
@@ -1053,6 +1061,23 @@ pub(crate) fn run(core: Arc<Core>) {
                 calibration = taken.or(calibration);
             }
             let round = Round::at(seen, read, stamped, calibrated);
+            let untimed_mode = core.stamps.disabled();
+            let mut untimed_batch_counts: Vec<(u64, u64)> = Vec::new();
+            if untimed_mode {
+                for retiree in &retire {
+                    if matches!(retiree.item, Item::Command { error: None, .. }) {
+                        if let Some(entry) = untimed_batch_counts
+                            .iter_mut()
+                            .find(|(value, _)| *value == retiree.value)
+                        {
+                            entry.1 += 1;
+                        } else {
+                            untimed_batch_counts.push((retiree.value, 1));
+                        }
+                    }
+                }
+            }
+            let mut saw_untimed_command = false;
             let mut recycles = Vec::with_capacity(retire.len());
             for (retiree, stamps) in retire.into_iter().zip(stamps) {
                 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -1080,7 +1105,18 @@ pub(crate) fn run(core: Arc<Core>) {
                         let within = (retiree.kernel_start(), seen);
                         calibration.place(&core.ticks, stamps, within)
                     });
-                let gpu_run = stamps.map(|(start, end)| core.ticks.span(start, end));
+                let mut gpu_run = stamps.map(|(start, end)| core.ticks.span(start, end));
+                if gpu_run.is_none() && untimed_mode {
+                    if let Item::Command { cb, error: None, .. } = &retiree.item {
+                        saw_untimed_command = true;
+                        let start_host = last_untimed_seen.max(cb.kernel_start());
+                        let batch_cmds = untimed_batch_counts
+                            .iter()
+                            .find(|(value, _)| *value == retiree.value)
+                            .map_or(1, |&(_, count)| count);
+                        gpu_run = Some(seen.saturating_sub(start_host) / batch_cmds.max(1));
+                    }
+                }
                 let early = retiree.value < retiree.last;
                 if !early {
                     for (queue, run) in deferred.drain(..) {
@@ -1119,6 +1155,9 @@ pub(crate) fn run(core: Arc<Core>) {
                 if let Some(span) = own.or(times) {
                     spans.push(span);
                 }
+            }
+            if saw_untimed_command {
+                last_untimed_seen = last_untimed_seen.max(seen);
             }
             // The GPU's writes before the signals the listeners see are the host's first: the
             // Shared memory the command buffers in flight may write is settled
@@ -1165,34 +1204,49 @@ pub(crate) fn run(core: Arc<Core>) {
         let mut semaphores = Vec::new();
         let mut values = Vec::new();
         let target = (state.flight.front()).map(|retiree| retiree.value.max(behind.unwrap_or(0)));
+        let single_progress_wait = core.cpu_icd && target.is_some() && state.watched.is_empty();
         if let Some(value) = target {
             semaphores.push(done.progress);
             values.push(value);
         }
-        for event in &state.watched {
-            if let Some(count) = event.next_pending() {
-                semaphores.push(event.semaphore);
-                values.push(count);
+        if !single_progress_wait {
+            for event in &state.watched {
+                if let Some(count) = event.next_pending() {
+                    semaphores.push(event.semaphore);
+                    values.push(count);
+                }
             }
+            semaphores.push(done.wake);
+            values.push(state.woken + 1);
         }
-        semaphores.push(done.wake);
-        values.push(state.woken + 1);
         state.waiting = Waiting::Gpu {
             progress: target.is_some(),
+            single: single_progress_wait,
         };
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         state.waits_for.clone_from(&values);
         drop(state);
-        let wait = vk::SemaphoreWaitInfo::default()
-            .flags(vk::SemaphoreWaitFlags::ANY)
-            .semaphores(&semaphores)
-            .values(&values);
+        let wait = if single_progress_wait {
+            vk::SemaphoreWaitInfo::default()
+                .semaphores(&semaphores)
+                .values(&values)
+        } else {
+            vk::SemaphoreWaitInfo::default()
+                .flags(vk::SemaphoreWaitFlags::ANY)
+                .semaphores(&semaphores)
+                .values(&values)
+        };
+        let timeout = if single_progress_wait {
+            CPU_SINGLE_WAIT_POLL.as_nanos() as u64
+        } else {
+            u64::MAX
+        };
         // The wait's start, which a loss at it names: how long the failing wait was in the driver
         // (`LossTiming::call_nanos`), a read at the loss alone giving its end.
         let began = times::host_time();
         // SAFETY: every semaphore is a timeline semaphore of the device, live while the state
         // holds its event or the core lives.
-        let result = unsafe { device.wait_semaphores(&wait, u64::MAX) };
+        let result = unsafe { device.wait_semaphores(&wait, timeout) };
         // For the device tests: the wait fails as out of host memory once the driver's call
         // returned (`Core::fail_gpu_waits`).
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]

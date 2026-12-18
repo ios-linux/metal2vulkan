@@ -1093,8 +1093,13 @@ impl ComputeCommandEncoder {
             }
         }
         self.declared_shared_write |= access.writes() && shared;
-        if access.writes() && self.declared_unstored_write.is_none() {
-            self.declared_unstored_write = unstored;
+        if access.writes() {
+            if let Resource::Texture(texture) = resource {
+                texture.ensure_storage_view()?;
+            }
+            if self.declared_unstored_write.is_none() {
+                self.declared_unstored_write = unstored;
+            }
         }
         self.changed();
         match self
@@ -1402,7 +1407,12 @@ impl ComputeCommandEncoder {
                             None
                         }
                         None => {
-                            texture.storage_gap(formatless && access.writes(), formatless && read)
+                            let gap = texture
+                                .storage_gap(formatless && access.writes(), formatless && read);
+                            if gap.is_none() {
+                                texture.ensure_storage_view()?;
+                            }
+                            gap
                         }
                     },
                     _ => None,

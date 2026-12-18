@@ -703,14 +703,10 @@ impl Begun {
                 .expect("the twin is made before the rendering ends early (`Begun::resume`)"),
             false => &held.begin,
         };
-        let [width, height] = pass.reach;
         let info = vk::RenderPassBeginInfo::default()
             .render_pass(object.pass)
             .framebuffer(held.framebuffer.framebuffer)
-            .render_area(vk::Rect2D {
-                offset: vk::Offset2D { x: 0, y: 0 },
-                extent: vk::Extent2D { width, height },
-            })
+            .render_area(pass.render_area)
             .clear_values(&self.clears);
         let contents = vk::SubpassBeginInfo::default().contents(vk::SubpassContents::INLINE);
         // SAFETY: as the caller states; the framebuffer was made with the pass's own object, which

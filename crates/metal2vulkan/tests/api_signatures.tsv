@@ -1409,12 +1409,16 @@ field	metal2vulkan-runtime::DeviceLoss.call	pub call: &'static str
 field	metal2vulkan-runtime::DeviceLoss.fault	pub fault: Option<Box<DeviceFault>>
 field	metal2vulkan-runtime::DeviceLoss.result	pub result: vk::Result
 field	metal2vulkan-runtime::DeviceOptions.block_mappings	pub block_mappings: Option<Arc<dyn BlockMappings>>
+field	metal2vulkan-runtime::DeviceOptions.disable_timestamps	pub disable_timestamps: bool
 field	metal2vulkan-runtime::DeviceOptions.extensions	pub extensions: Vec<DeviceExtension>
 field	metal2vulkan-runtime::DeviceOptions.features	pub features: Vec<ConsumerFeature>
+field	metal2vulkan-runtime::DeviceOptions.group_run_nanos	pub group_run_nanos: u64
 field	metal2vulkan-runtime::DeviceOptions.host_memory_limit	pub host_memory_limit: Option<u64>
 field	metal2vulkan-runtime::DeviceOptions.pipeline_cache_cap	pub pipeline_cache_cap: Option<u64>
 field	metal2vulkan-runtime::DeviceOptions.pipeline_cache_dir	pub pipeline_cache_dir: Option<PathBuf>
+field	metal2vulkan-runtime::DeviceOptions.prefer_general_layout	pub prefer_general_layout: bool
 field	metal2vulkan-runtime::DeviceOptions.stage_memory_ceiling	pub stage_memory_ceiling: u64
+field	metal2vulkan-runtime::DeviceOptions.texture_pool_bytes	pub texture_pool_bytes: u64
 field	metal2vulkan-runtime::Export.handle	pub handle: std::os::fd::OwnedFd
 field	metal2vulkan-runtime::Export.handle	pub handle: std::os::windows::io::OwnedHandle
 field	metal2vulkan-runtime::Export.memory_type	pub memory_type: u32
@@ -2017,6 +2021,7 @@ field	metal2vulkan-runtime::RenderPassDepthAttachmentDescriptor.texture	pub text
 field	metal2vulkan-runtime::RenderPassDescriptor.color_attachments	pub color_attachments: [RenderPassColorAttachmentDescriptor; MAX_COLOR_ATTACHMENTS]
 field	metal2vulkan-runtime::RenderPassDescriptor.default_raster_sample_count	pub default_raster_sample_count: u32
 field	metal2vulkan-runtime::RenderPassDescriptor.depth_attachment	pub depth_attachment: RenderPassDepthAttachmentDescriptor
+field	metal2vulkan-runtime::RenderPassDescriptor.render_area	pub render_area: Option<[u32; 4]>
 field	metal2vulkan-runtime::RenderPassDescriptor.render_target_array_length	pub render_target_array_length: u32
 field	metal2vulkan-runtime::RenderPassDescriptor.render_target_height	pub render_target_height: u32
 field	metal2vulkan-runtime::RenderPassDescriptor.render_target_width	pub render_target_width: u32
@@ -6286,6 +6291,7 @@ method	metal2vulkan-runtime::Buffer::new_texture_fenced	pub fn new_texture_fence
 method	metal2vulkan-runtime::Buffer::new_texture_in_place	pub fn new_texture_in_place(&self, descriptor: &TextureDescriptor, index: Option<u32>, offset: u64, bytes_per_row: u64) -> Result<Texture, Error>
 method	metal2vulkan-runtime::Buffer::new_texture_in_place_fenced	pub fn new_texture_in_place_fenced(&self, descriptor: &TextureDescriptor, index: Option<u32>, offset: u64, bytes_per_row: u64, fence: &mut dyn RestoreFence) -> Result<Texture, Error>
 method	metal2vulkan-runtime::Buffer::new_tiled_texture	pub fn new_tiled_texture(&self, descriptor: &TextureDescriptor, index: Option<u32>, offset: u64, bytes_per_row: u64) -> Result<Texture, Error>
+method	metal2vulkan-runtime::Buffer::new_unpublished_surface_texture	pub unsafe fn new_unpublished_surface_texture(&self, descriptor: &TextureDescriptor, index: Option<u32>, bytes_per_row: u64) -> Result<Texture, Error>
 method	metal2vulkan-runtime::Buffer::new_ycbcr_texture	pub fn new_ycbcr_texture(&self, descriptor: &TextureDescriptor, index: Option<u32>, planes: [(u64, u64); 2], (range, matrix): (YCbCrRange, YCbCrMatrix)) -> Result<Texture, Error>
 method	metal2vulkan-runtime::Buffer::offset	pub fn offset(&self) -> u64
 method	metal2vulkan-runtime::Buffer::texture_copy_cause	pub fn texture_copy_cause(&self, descriptor: &TextureDescriptor, offset: u64, bytes_per_row: u64) -> Result<Option<OverCause>, Error>
@@ -6428,6 +6434,7 @@ method	metal2vulkan-runtime::Device::supports_texture_sample_count	pub fn suppor
 method	metal2vulkan-runtime::Device::take_block	pub fn take_block(&self, class: MemoryClass, len: u64) -> Result<Block, Error>
 method	metal2vulkan-runtime::Device::texture_level_info	pub fn texture_level_info(&self, query: &TextureLevelQuery) -> TextureLevelInfo
 method	metal2vulkan-runtime::Device::translator	pub fn translator(&self) -> &metal2vulkan::device::Device
+method	metal2vulkan-runtime::Device::unpublished_surface_layout	pub fn unpublished_surface_layout(&self, d: &TextureDescriptor) -> Option<(u64, u64)>
 method	metal2vulkan-runtime::Device::wait_idle	pub fn wait_idle(&self, timeout: Duration) -> Result<bool, Error>
 method	metal2vulkan-runtime::Device::with_present_queue	pub fn with_present_queue<R>(&self, f: impl FnOnce(vk::Queue) -> R) -> R
 method	metal2vulkan-runtime::Device::zero_block_range	pub fn zero_block_range(&self, block: BlockId, offset: u64, length: u64) -> Result<(), Error>

@@ -123,6 +123,304 @@ enum Way {
 /// its own and leaves none for the encoders after it. Each texture's level and slice leaves its
 /// home layout for the copy and comes back in the same call; no element of set 1 is rewritten.
 ///
+/// Pending blit operations accumulated inside [`BlitCommandEncoder`] so disjoint blits share one
+/// leading barrier (with all image `away` transitions) and one closing barrier (with all `back`
+/// transitions), and adjacent copies between the same resources coalesce into multi-region calls.
+#[derive(Default)]
+struct BlitBatch {
+    command: Option<vk::CommandBuffer>,
+    ops: Vec<PendingBlit>,
+    away: Vec<vk::ImageMemoryBarrier2<'static>>,
+    back: Vec<vk::ImageMemoryBarrier2<'static>>,
+    buf_reads: Vec<(vk::Buffer, u64, u64)>,
+    buf_writes: Vec<(vk::Buffer, u64, u64)>,
+    all_buf_ids: Vec<u32>,
+    aliased_tex_ids: Vec<u32>,
+    tracked_reads: Vec<u32>,
+    tracked_writes: Vec<u32>,
+    subresources: Vec<SubresourceUse>,
+}
+
+struct SubresourceUse {
+    image: vk::Image,
+    level: u32,
+    layer: u32,
+    aspect: vk::ImageAspectFlags,
+    layout: vk::ImageLayout,
+    writes: Vec<([u32; 3], [u32; 3])>,
+}
+
+enum PendingBlit {
+    CopyBuffer {
+        src: vk::Buffer,
+        dst: vk::Buffer,
+        regions: Vec<vk::BufferCopy>,
+    },
+    FillBuffer {
+        buffer: vk::Buffer,
+        offset: u64,
+        length: u64,
+        word: u32,
+    },
+    CopyBufferToImage {
+        buffer: vk::Buffer,
+        image: vk::Image,
+        layout: vk::ImageLayout,
+        regions: Vec<vk::BufferImageCopy>,
+    },
+    CopyImageToBuffer {
+        image: vk::Image,
+        layout: vk::ImageLayout,
+        buffer: vk::Buffer,
+        regions: Vec<vk::BufferImageCopy>,
+    },
+    CopyImage {
+        src: vk::Image,
+        src_layout: vk::ImageLayout,
+        dst: vk::Image,
+        dst_layout: vk::ImageLayout,
+        regions: Vec<vk::ImageCopy>,
+    },
+}
+
+fn spans_overlap(a: (vk::Buffer, u64, u64), b: (vk::Buffer, u64, u64)) -> bool {
+    a.0 == b.0 && a.1 < b.2 && b.1 < a.2
+}
+
+fn boxes_overlap(a: ([u32; 3], [u32; 3]), b: ([u32; 3], [u32; 3])) -> bool {
+    (0..3).all(|i| a.0[i] < b.0[i] + b.1[i] && b.0[i] < a.0[i] + a.1[i])
+}
+
+fn is_single_slab(slabs: Option<Slabs>, size: [u32; 3]) -> bool {
+    matches!(slabs, Some(Slabs::Across { axis, thickness, .. }) if thickness >= size[axis])
+}
+
+fn is_aliased_buf(buffer: &Buffer) -> bool {
+    buffer.object().placement().is_some()
+}
+
+fn is_aliased_tex(texture: &Texture) -> bool {
+    texture.object().placement().is_some()
+        || texture.in_place().is_some()
+        || texture.object().image_of().is_some_and(|image| image.surface())
+        || texture.copied_over().is_some()
+}
+
+fn is_pure_surface_tex(texture: &Texture) -> bool {
+    texture.object().image_of().is_some_and(|image| image.surface())
+        && texture.object().placement().is_none()
+        && texture.in_place().is_none()
+        && texture.copied_over().is_none()
+}
+
+fn copy_byte_span(
+    vk_buffer: vk::Buffer,
+    base: u64,
+    len: u64,
+    copy: &BufferCopy,
+) -> (vk::Buffer, u64, u64) {
+    let bw = u64::from(copy.unit.block[0]).max(1);
+    let bh = u64::from(copy.unit.block[1]).max(1);
+    let cols = u64::from(copy.placed.size[0]).div_ceil(bw);
+    let rows = u64::from(copy.placed.size[1]).div_ceil(bh);
+    let depth = u64::from(copy.placed.size[2]);
+    let elem = u64::from(copy.unit.bytes);
+    let row_bytes = cols.saturating_mul(elem);
+    let row_stride = if copy.row_length == 0 {
+        row_bytes
+    } else {
+        u64::from(copy.row_length).div_ceil(bw).saturating_mul(elem)
+    };
+    let image_bytes = if rows == 0 {
+        0
+    } else {
+        (rows - 1)
+            .saturating_mul(row_stride)
+            .saturating_add(row_bytes)
+    };
+    let total = if depth == 0 {
+        0
+    } else {
+        (depth - 1)
+            .saturating_mul(copy.bytes_per_image)
+            .saturating_add(image_bytes)
+    };
+    let max_end = base.saturating_add(len);
+    let end = copy.offset.saturating_add(total).min(max_end);
+    (vk_buffer, copy.offset, end)
+}
+
+impl BlitBatch {
+    fn clear(&mut self) {
+        self.command = None;
+        self.ops.clear();
+        self.away.clear();
+        self.back.clear();
+        self.buf_reads.clear();
+        self.buf_writes.clear();
+        self.all_buf_ids.clear();
+        self.aliased_tex_ids.clear();
+        self.tracked_reads.clear();
+        self.tracked_writes.clear();
+        self.subresources.clear();
+    }
+
+    fn buf_conflicts(&self, buffer: &Buffer, span: (vk::Buffer, u64, u64), write: bool) -> bool {
+        let tid = buffer.tracked_id();
+        if self.aliased_tex_ids.contains(&tid) {
+            return true;
+        }
+        if is_aliased_buf(buffer) {
+            if write {
+                if self.tracked_reads.contains(&tid) || self.tracked_writes.contains(&tid) {
+                    return true;
+                }
+            } else if self.tracked_writes.contains(&tid) {
+                return true;
+            }
+        }
+        if self.buf_writes.iter().any(|&s| spans_overlap(s, span)) {
+            return true;
+        }
+        if write && self.buf_reads.iter().any(|&s| spans_overlap(s, span)) {
+            return true;
+        }
+        false
+    }
+
+    fn record_buf(&mut self, buffer: &Buffer, span: (vk::Buffer, u64, u64), write: bool) {
+        let tid = buffer.tracked_id();
+        if !self.all_buf_ids.contains(&tid) {
+            self.all_buf_ids.push(tid);
+        }
+        if is_aliased_buf(buffer) {
+            let list = if write {
+                &mut self.tracked_writes
+            } else {
+                &mut self.tracked_reads
+            };
+            if !list.contains(&tid) {
+                list.push(tid);
+            }
+        }
+        if write {
+            self.buf_writes.push(span);
+        } else {
+            self.buf_reads.push(span);
+        }
+    }
+
+    fn tex_conflicts(
+        &self,
+        texture: &Texture,
+        placed: Placed,
+        aspect: vk::ImageAspectFlags,
+        layout: vk::ImageLayout,
+        away_old_layout: vk::ImageLayout,
+        write: bool,
+    ) -> bool {
+        let tid = texture.tracked_id();
+        if is_aliased_tex(texture) {
+            if self.all_buf_ids.contains(&tid) {
+                return true;
+            }
+            if !is_pure_surface_tex(texture) {
+                if write {
+                    if self.tracked_reads.contains(&tid) || self.tracked_writes.contains(&tid) {
+                        return true;
+                    }
+                } else if self.tracked_writes.contains(&tid) {
+                    return true;
+                }
+            }
+        }
+        let image = texture.image();
+        for existing in &self.subresources {
+            if existing.image == image
+                && existing.level == placed.level
+                && existing.layer == placed.layer
+                && existing.aspect.intersects(aspect)
+            {
+                if existing.layout != layout || existing.aspect != aspect {
+                    return true;
+                }
+                if away_old_layout == vk::ImageLayout::UNDEFINED {
+                    return true;
+                }
+                if write
+                    && existing
+                        .writes
+                        .iter()
+                        .any(|&b| boxes_overlap(b, (placed.origin, placed.size)))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn record_tex(
+        &mut self,
+        texture: &Texture,
+        placed: Placed,
+        aspect: vk::ImageAspectFlags,
+        layout: vk::ImageLayout,
+        barriers: (
+            vk::ImageMemoryBarrier2<'static>,
+            vk::ImageMemoryBarrier2<'static>,
+        ),
+        write: bool,
+    ) {
+        let (away, back) = barriers;
+        let tid = texture.tracked_id();
+        if is_aliased_tex(texture) {
+            if !self.aliased_tex_ids.contains(&tid) {
+                self.aliased_tex_ids.push(tid);
+            }
+            let list = if write {
+                &mut self.tracked_writes
+            } else {
+                &mut self.tracked_reads
+            };
+            if !list.contains(&tid) {
+                list.push(tid);
+            }
+        }
+        let image = texture.image();
+        if let Some(existing) = self.subresources.iter_mut().find(|s| {
+            s.image == image
+                && s.level == placed.level
+                && s.layer == placed.layer
+                && s.aspect == aspect
+                && s.layout == layout
+        }) {
+            if write {
+                existing.writes.push((placed.origin, placed.size));
+            }
+            return;
+        }
+        if away.old_layout != away.new_layout {
+            self.away.push(away);
+        }
+        if back.old_layout != back.new_layout {
+            self.back.push(back);
+        }
+        self.subresources.push(SubresourceUse {
+            image,
+            level: placed.level,
+            layer: placed.layer,
+            aspect,
+            layout,
+            writes: if write {
+                vec![(placed.origin, placed.size)]
+            } else {
+                Vec::new()
+            },
+        });
+    }
+}
+
 /// Owned: one thread encodes at a time. Dropping it ends it, as
 /// [`end_encoding`](Self::end_encoding) does.
 pub struct BlitCommandEncoder {
@@ -131,6 +429,9 @@ pub struct BlitCommandEncoder {
     core: Arc<Core>,
     /// What the command buffer records, held while the encoder is open.
     building: Option<Box<Building>>,
+    /// Deferred disjoint-blit batch flushed on hazard, non-batchable op, or encoder end.
+    /// Boxed lazily so `BlitCommandEncoder` stays compact when opened/moved.
+    batch: Option<Box<BlitBatch>>,
 }
 
 impl CommandBuffer {
@@ -145,6 +446,7 @@ impl CommandBuffer {
             command_buffer: self.clone(),
             core: Arc::clone(building.device.core()),
             building: Some(building),
+            batch: None,
         })
     }
 }
@@ -159,6 +461,108 @@ impl BlitCommandEncoder {
         let building = (self.building.as_deref_mut())
             .expect("an encoder holds its command buffer's recording until it ends");
         (&self.core, building)
+    }
+
+    fn batch_mut(&mut self) -> &mut BlitBatch {
+        self.batch.get_or_insert_with(|| Box::new(BlitBatch::default()))
+    }
+
+    /// True when the active recording has no heap aliasing or live copied-over textures that could
+    /// cause `open_segment`/`overs_before`/`managed_backs` to split a segment mid-batch.
+    fn can_batch(&self) -> bool {
+        let aliased = self
+            .building
+            .as_deref()
+            .is_some_and(Building::aliased);
+        !aliased
+            && self
+                .core
+                .copied_overs
+                .load(std::sync::atomic::Ordering::Relaxed)
+                == 0
+    }
+
+    /// Records any deferred disjoint blits behind one leading barrier and one closing barrier.
+    fn flush_batch(&mut self) {
+        let Some(batch) = self.batch.as_deref_mut() else {
+            return;
+        };
+        if batch.ops.is_empty() {
+            return;
+        }
+        let command = batch
+            .command
+            .expect("batched blit already obtained its recording command buffer");
+        let building = (self.building.as_deref_mut())
+            .expect("an encoder holds its command buffer's recording until it ends");
+        let earlier = [memory_barrier(Reach::Commands)];
+        let device = &self.core.device;
+        // SAFETY: every op in `batch` was validated when queued into `command`, its resources are
+        // retained by `building`, no render pass is active, and each image subresource is in its
+        // transfer layout between the leading barrier and `close`.
+        unsafe {
+            device.cmd_pipeline_barrier2(
+                command,
+                &vk::DependencyInfo::default()
+                    .memory_barriers(&earlier)
+                    .image_memory_barriers(&batch.away),
+            );
+            for op in batch.ops.drain(..) {
+                match op {
+                    PendingBlit::CopyBuffer { src, dst, regions } => {
+                        device.cmd_copy_buffer(command, src, dst, &regions);
+                    }
+                    PendingBlit::FillBuffer {
+                        buffer,
+                        offset,
+                        length,
+                        word,
+                    } => {
+                        device.cmd_fill_buffer(command, buffer, offset, length, word);
+                    }
+                    PendingBlit::CopyBufferToImage {
+                        buffer,
+                        image,
+                        layout,
+                        regions,
+                    } => {
+                        device.cmd_copy_buffer_to_image(command, buffer, image, layout, &regions);
+                    }
+                    PendingBlit::CopyImageToBuffer {
+                        image,
+                        layout,
+                        buffer,
+                        regions,
+                    } => {
+                        device.cmd_copy_image_to_buffer(command, image, layout, buffer, &regions);
+                    }
+                    PendingBlit::CopyImage {
+                        src,
+                        src_layout,
+                        dst,
+                        dst_layout,
+                        regions,
+                    } => {
+                        device.cmd_copy_image(
+                            command,
+                            src,
+                            src_layout,
+                            dst,
+                            dst_layout,
+                            &regions,
+                        );
+                    }
+                }
+            }
+            close(&self.core, command, &batch.back);
+        }
+        building.count(Metric::BlitBarriers);
+        building.count(Metric::BlitBarriers);
+        building.count_by(
+            Metric::HomeMoves,
+            home_moves(&batch.away) + home_moves(&batch.back),
+        );
+        batch.clear();
     }
 
     /// `copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:`
@@ -244,7 +648,7 @@ impl BlitCommandEncoder {
                 (destination, to, destination_texels),
             );
         }
-        let (core, building) = self.parts();
+        let (_core, building) = self.parts();
         let same = source.id() == destination.id();
         let sides = (Side::of(source), Side::of(destination));
         let Some(copy) = texture_copy(&sides.0, from, size, &sides.1, to, same)? else {
@@ -255,6 +659,75 @@ impl BlitCommandEncoder {
             let pixel_format = sides.0.descriptor.pixel_format;
             return Err(Error::Unsupported(Gap::OverlappingCopy { pixel_format }));
         }
+        let single_slab = !same && is_single_slab(copy.slabs, copy.from.size);
+        let batchable = single_slab && self.can_batch();
+        if batchable {
+            let (read, write) = copy.layouts();
+            let moves = copy.moves(source, destination);
+            let (away, back) = (moves.away(), moves.back());
+            if away.len() == 2 && back.len() == 2 {
+                let (away_src, away_dst) = (away[0], away[1]);
+                let (back_src, back_dst) = (back[0], back[1]);
+                if self.batch.as_deref().is_some_and(|b| {
+                    b.tex_conflicts(source, copy.from, copy.aspect, read, away_src.old_layout, false)
+                        || b.tex_conflicts(destination, copy.to, copy.aspect, write, away_dst.old_layout, true)
+                }) {
+                    self.flush_batch();
+                }
+                let building = self.building();
+                building.open_segment()?;
+                building.keep_texture(source);
+                building.keep_texture(destination);
+                building.wrote_texture_managed(destination);
+                let overs = [
+                    (Reached::Texture(source.object()), Access::Read),
+                    (Reached::Texture(destination.object()), Access::ReadWrite),
+                ];
+                building.overs_before(overs, false)?;
+                let command = building.ordered_command()?;
+                if destination.host_reads() {
+                    building.wrote_host();
+                }
+                building.wrote_shared_texture(destination);
+                building.overs_after(overs, false);
+                let batch = self.batch_mut();
+                batch.command = Some(command);
+                batch.record_tex(source, copy.from, copy.aspect, read, (away_src, back_src), false);
+                batch.record_tex(destination, copy.to, copy.aspect, write, (away_dst, back_dst), true);
+                let region = copy.regions().next().expect("single slab produces one region");
+                let src_img = source.image();
+                let src_lay = source.copy_layout(read);
+                let dst_img = destination.image();
+                let dst_lay = destination.copy_layout(write);
+                match batch.ops.last_mut() {
+                    Some(PendingBlit::CopyImage {
+                        src,
+                        src_layout,
+                        dst,
+                        dst_layout,
+                        regions,
+                    }) if *src == src_img
+                        && *src_layout == src_lay
+                        && *dst == dst_img
+                        && *dst_layout == dst_lay =>
+                    {
+                        regions.push(region);
+                    }
+                    _ => {
+                        batch.ops.push(PendingBlit::CopyImage {
+                            src: src_img,
+                            src_layout: src_lay,
+                            dst: dst_img,
+                            dst_layout: dst_lay,
+                            regions: vec![region],
+                        });
+                    }
+                }
+                return Ok(());
+            }
+        }
+        self.flush_batch();
+        let (core, building) = self.parts();
         // The copy's segment marks what it does, in a new one past a signal.
         building.open_segment()?;
         building.keep_texture(source);
@@ -603,7 +1076,7 @@ impl BlitCommandEncoder {
         destination_offset: u64,
         size: u64,
     ) -> Result<(), Error> {
-        let (core, building) = self.parts();
+        let (core, _building) = self.parts();
         if !source.is_of(core) || !destination.is_of(core) {
             return Err(Error::Refused(Refusal::OtherDevice));
         }
@@ -623,6 +1096,61 @@ impl BlitCommandEncoder {
         else {
             return Ok(());
         };
+        let batchable = !same && self.can_batch();
+        if batchable {
+            let mut it = chunks.regions();
+            if let (Some(region), None) = (it.next(), it.next()) {
+                let src_span = (from.buffer, region.src_offset, region.src_offset + region.size);
+                let dst_span = (to.buffer, region.dst_offset, region.dst_offset + region.size);
+                if self.batch.as_deref().is_some_and(|b| {
+                    b.buf_conflicts(source, src_span, false)
+                        || b.buf_conflicts(destination, dst_span, true)
+                }) {
+                    self.flush_batch();
+                }
+                let building = self.building();
+                building.open_segment()?;
+                building.keep(source);
+                building.keep(destination);
+                let mut backs = Vec::new();
+                building.managed_reach(source, &mut backs);
+                building.managed_reach(destination, &mut backs);
+                building.managed_backs(backs)?;
+                building.wrote_managed(destination);
+                let overs = [
+                    (Reached::Buffer(source.span()), Access::Read),
+                    (Reached::Buffer(destination.span()), Access::Write),
+                ];
+                building.overs_before(overs, false)?;
+                let command = building.ordered_command()?;
+                building.overs_after(overs, false);
+                if destination.is_shared() {
+                    building.wrote_host();
+                }
+                building.wrote_shared_buffer(destination);
+                let batch = self.batch_mut();
+                batch.command = Some(command);
+                batch.record_buf(source, src_span, false);
+                batch.record_buf(destination, dst_span, true);
+                match batch.ops.last_mut() {
+                    Some(PendingBlit::CopyBuffer { src, dst, regions })
+                        if *src == from.buffer && *dst == to.buffer =>
+                    {
+                        regions.push(region);
+                    }
+                    _ => {
+                        batch.ops.push(PendingBlit::CopyBuffer {
+                            src: from.buffer,
+                            dst: to.buffer,
+                            regions: vec![region],
+                        });
+                    }
+                }
+                return Ok(());
+            }
+        }
+        self.flush_batch();
+        let (core, building) = self.parts();
         // The copy's segment marks what it does and takes the copies back owed to it, in a new
         // one past a signal.
         building.open_segment()?;
@@ -798,8 +1326,146 @@ impl BlitCommandEncoder {
         copies: &[BufferCopy],
         into_image: bool,
     ) -> Result<(), Error> {
-        let (core, building) = self.parts();
         let vk_buffer = buffer.device_range().0;
+        if let [copy] = copies {
+            if self.can_batch() {
+                let mut slabs_it = copy.slabs();
+                if let (Some(slab), None) = (slabs_it.next(), slabs_it.next()) {
+                    let (layout, access) = match into_image {
+                        true => (
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            vk::AccessFlags2::TRANSFER_WRITE,
+                        ),
+                        false => (
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            vk::AccessFlags2::TRANSFER_READ,
+                        ),
+                    };
+                    let away_one = match into_image {
+                        true => texture.away_into(&copy.placed, copy.unit.aspect),
+                        false => texture.away(&copy.placed, layout, access),
+                    };
+                    let back_one = texture.back(&copy.placed, layout);
+                    let base = buffer.device_range().1;
+                    let buf_span = copy_byte_span(vk_buffer, base, buffer.length(), copy);
+                    if self.batch.as_deref().is_some_and(|b| {
+                        b.buf_conflicts(buffer, buf_span, !into_image)
+                            || b.tex_conflicts(
+                                texture,
+                                copy.placed,
+                                copy.unit.aspect,
+                                layout,
+                                away_one.old_layout,
+                                into_image,
+                            )
+                    }) {
+                        self.flush_batch();
+                    }
+                    let building = self.building();
+                    building.open_segment()?;
+                    building.keep_texture(texture);
+                    building.keep(buffer);
+                    let mut backs = Vec::new();
+                    building.managed_reach(buffer, &mut backs);
+                    building.managed_backs(backs)?;
+                    match into_image {
+                        true => building.wrote_texture_managed(texture),
+                        false => building.wrote_managed(buffer),
+                    }
+                    let overs = match into_image {
+                        true => [
+                            (Reached::Texture(texture.object()), Access::ReadWrite),
+                            (Reached::Buffer(buffer.span()), Access::Read),
+                        ],
+                        false => [
+                            (Reached::Texture(texture.object()), Access::Read),
+                            (Reached::Buffer(buffer.span()), Access::ReadWrite),
+                        ],
+                    };
+                    building.overs_before(overs, false)?;
+                    let command = building.ordered_command()?;
+                    building.overs_after(overs, false);
+                    let host = match into_image {
+                        true => texture.host_reads(),
+                        false => buffer.is_shared(),
+                    };
+                    if host {
+                        building.wrote_host();
+                    }
+                    match into_image {
+                        true => building.wrote_shared_texture(texture),
+                        false => building.wrote_shared_buffer(buffer),
+                    }
+                    let named = texture.copy_layout(layout);
+                    let mut regions = Vec::new();
+                    for region in slab {
+                        if into_image {
+                            regions.push(region);
+                        } else {
+                            regions.extend_from_slice(
+                                copy_out::regions(&copy.unit, region).as_slice(),
+                            );
+                        }
+                    }
+                    let batch = self.batch_mut();
+                    batch.command = Some(command);
+                    batch.record_buf(buffer, buf_span, !into_image);
+                    batch.record_tex(
+                        texture,
+                        copy.placed,
+                        copy.unit.aspect,
+                        layout,
+                        (away_one, back_one),
+                        into_image,
+                    );
+                    let tex_img = texture.image();
+                    if into_image {
+                        match batch.ops.last_mut() {
+                            Some(PendingBlit::CopyBufferToImage {
+                                buffer: prev_buf,
+                                image: prev_img,
+                                layout: prev_lay,
+                                regions: prev_regions,
+                            }) if *prev_buf == vk_buffer
+                                && *prev_img == tex_img
+                                && *prev_lay == named =>
+                            {
+                                prev_regions.extend(regions);
+                            }
+                            _ => batch.ops.push(PendingBlit::CopyBufferToImage {
+                                buffer: vk_buffer,
+                                image: tex_img,
+                                layout: named,
+                                regions,
+                            }),
+                        }
+                    } else {
+                        match batch.ops.last_mut() {
+                            Some(PendingBlit::CopyImageToBuffer {
+                                image: prev_img,
+                                layout: prev_lay,
+                                buffer: prev_buf,
+                                regions: prev_regions,
+                            }) if *prev_buf == vk_buffer
+                                && *prev_img == tex_img
+                                && *prev_lay == named =>
+                            {
+                                prev_regions.extend(regions);
+                            }
+                            _ => batch.ops.push(PendingBlit::CopyImageToBuffer {
+                                image: tex_img,
+                                layout: named,
+                                buffer: vk_buffer,
+                                regions,
+                            }),
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        self.flush_batch();
+        let (core, building) = self.parts();
         // The copies' segment marks what they do and takes the copies back owed to them, in a new
         // one past a signal.
         building.open_segment()?;
@@ -958,13 +1624,50 @@ impl BlitCommandEncoder {
         range: Range<u64>,
         value: u8,
     ) -> Result<(), Error> {
-        let (core, building) = self.parts();
+        let (core, _building) = self.parts();
         if !buffer.is_of(core) {
             return Err(Error::Refused(Refusal::OtherDevice));
         }
         let (vk_buffer, base) = buffer.device_range();
         let (offset, end) = fill_range(base, buffer.length(), range)?;
         let source = crate::fill::zeros_for(core, offset, end)?;
+        let len = end - offset;
+        let simple_word_fill = offset.is_multiple_of(4)
+            && len.is_multiple_of(4)
+            && (len >= 65536 || offset == 0 || !offset.is_multiple_of(65536));
+        if simple_word_fill && self.can_batch() {
+            let fill_span = (vk_buffer, offset, end);
+            if self.batch.as_deref().is_some_and(|b| b.buf_conflicts(buffer, fill_span, true)) {
+                self.flush_batch();
+            }
+            let building = self.building();
+            building.open_segment()?;
+            building.keep(buffer);
+            let mut backs = Vec::new();
+            building.managed_reach(buffer, &mut backs);
+            building.managed_backs(backs)?;
+            building.wrote_managed(buffer);
+            let overs = [(Reached::Buffer(buffer.span()), Access::Write)];
+            building.overs_before(overs, false)?;
+            let command = building.ordered_command()?;
+            building.overs_after(overs, false);
+            if buffer.is_shared() {
+                building.wrote_host();
+            }
+            building.wrote_shared_buffer(buffer);
+            let batch = self.batch_mut();
+            batch.command = Some(command);
+            batch.record_buf(buffer, fill_span, true);
+            batch.ops.push(PendingBlit::FillBuffer {
+                buffer: vk_buffer,
+                offset,
+                length: len,
+                word: u32::from_ne_bytes([value; 4]),
+            });
+            return Ok(());
+        }
+        self.flush_batch();
+        let (core, building) = self.parts();
         // The fill's segment marks what it does and takes the copies back owed to it, in a new
         // one past a signal.
         building.open_segment()?;
@@ -1024,6 +1727,7 @@ impl BlitCommandEncoder {
         buffer: &IndirectCommandBuffer,
         range: Range<u32>,
     ) -> Result<(), Error> {
+        self.flush_batch();
         let (core, building) = self.parts();
         if !buffer.is_of(core) {
             return Err(Error::Refused(Refusal::OtherDevice));
@@ -1104,6 +1808,7 @@ impl BlitCommandEncoder {
     /// Apple defines no mipmaps of; [`Gap::MipmapFilter`] where the device's blits do not
     /// filter the texture's image; [`Error::Vulkan`] where the command buffer cannot record.
     pub fn generate_mipmaps(&mut self, texture: &Texture) -> Result<(), Error> {
+        self.flush_batch();
         let (core, building) = self.parts();
         if !texture.is_of(core) {
             return Err(Error::Refused(Refusal::OtherDevice));
@@ -1292,6 +1997,7 @@ impl BlitCommandEncoder {
     /// Err: [`Refusal::OtherDevice`] for another device's resource; [`Error::Vulkan`] where the
     /// command buffer cannot record.
     pub fn synchronize_resource(&mut self, resource: Resource<'_>) -> Result<(), Error> {
+        self.flush_batch();
         match resource {
             Resource::Buffer(buffer) if buffer.is_of(&self.core) => self.read_back(buffer)?,
             Resource::Texture(texture) if texture.is_of(&self.core) => {
@@ -1385,6 +2091,7 @@ impl BlitCommandEncoder {
     ///
     /// Err: [`Refusal::OtherDevice`] for another device's fence.
     pub fn update_fence(&mut self, fence: &Fence) -> Result<(), Error> {
+        self.flush_batch();
         fence.check(&self.core)?;
         self.building().fences().update(fence);
         Ok(())
@@ -1396,6 +2103,7 @@ impl BlitCommandEncoder {
     ///
     /// Err: as [`update_fence`](Self::update_fence).
     pub fn wait_for_fence(&mut self, fence: &Fence) -> Result<(), Error> {
+        self.flush_batch();
         fence.check(&self.core)?;
         self.building().fences().wait(fence);
         Ok(())
@@ -1408,7 +2116,9 @@ impl BlitCommandEncoder {
     /// Vulkan command buffers ends with one, so the work of earlier command buffers, of this
     /// queue or another (each goes to the device's one `VkQueue`), runs before it. Metal's stage
     /// masks narrow the wait; this one never waits for less.
-    pub fn barrier_after_queue_stages(&mut self) {}
+    pub fn barrier_after_queue_stages(&mut self) {
+        self.flush_batch();
+    }
 
     /// `endEncoding`. Each copy ordered itself, so the encoder owes no barrier but a release's.
     pub fn end_encoding(mut self) {
@@ -1416,6 +2126,7 @@ impl BlitCommandEncoder {
     }
 
     fn end(&mut self) {
+        self.flush_batch();
         if let Some(building) = self.building.take() {
             self.command_buffer.close_encoder(building);
         }

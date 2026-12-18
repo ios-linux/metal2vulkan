@@ -1621,6 +1621,13 @@ impl Pool {
         }
     }
 
+    /// Wakes the block-maker thread so it can arm its idle timer (for example when the first
+    /// retired texture enters [`crate::texture_pool::TexturePool`]).
+    pub(crate) fn poke(&self) {
+        let _state = self.lock();
+        self.changed.notify_all();
+    }
+
     /// The idle rule's clock: [`host_time`](crate::host_time), or, in the device tests, the time
     /// they hold it at (`hold_idle_clock`, built only in the device tests).
     pub(crate) fn clock(&self) -> u64 {
@@ -3386,6 +3393,24 @@ fn idle_step<'a>(
             return (pool.lock(), Idle::Freed);
         }
         Some(Err(due)) => wake = wake.min(due),
+        None => {}
+    }
+    let pooled_step = match pass {
+        Pass::Quiet | Pass::Short => core.texture_pool.pop_one().map(Ok),
+        Pass::At(Stamp { at, .. }) => core.texture_pool.due(at),
+    };
+    match pooled_step {
+        Some(Ok(tex)) => {
+            drop(state);
+            crate::reaper::free(core, tex.into_free());
+            return (pool.lock(), Idle::Freed);
+        }
+        Some(Err(due_at)) => {
+            wake = wake.min(Wake {
+                at: Some(due_at),
+                events: None,
+            });
+        }
         None => {}
     }
     let mut gone = None;

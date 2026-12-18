@@ -325,6 +325,9 @@ pub(crate) struct Core {
     /// `VK_EXT_device_fault`'s command, where device creation enabled it (where the device lists
     /// it): a lost device's fault report, read once, at its first loss (`crate::fault`).
     pub(crate) fault: Option<ash::ext::device_fault::Device>,
+    /// True when the physical device is a software/CPU Vulkan ICD (`VK_PHYSICAL_DEVICE_TYPE_CPU`,
+    /// e.g. Mesa Lavapipe). Used to avoid multi-semaphore `WAIT_ANY` polling spins in `complete.rs`.
+    pub(crate) cpu_icd: bool,
     /// `VK_EXT_mesh_shader`'s draw commands, where device creation enabled it with its stages
     /// (`floor::MESH_EXTENSIONS`): a mesh render pipeline state's draws record them.
     pub(crate) mesh: Option<ash::ext::mesh_shader::Device>,
@@ -544,6 +547,8 @@ pub(crate) struct Core {
     pub(crate) claims: Mutex<HashMap<BlockId, Weak<Claim>>>,
     /// The blocks textures are placed in.
     pub(crate) places: Places,
+    /// Bounded reuse pool for retired 2D textures (`DeviceOptions::texture_pool_bytes`).
+    pub(crate) texture_pool: crate::texture_pool::TexturePool,
     /// The zero source, once the block-maker thread made it ([`crate::fill::zeros`]).
     pub(crate) filler: OnceLock<Filler>,
     pub(crate) recorders: Recorders,
@@ -722,6 +727,26 @@ pub struct DeviceOptions {
     /// `None`, the default, is no limit. Metal's nearest counterpart is
     /// `recommendedMaxWorkingSetSize`, which this does not implement.
     pub host_memory_limit: Option<u64>,
+    /// No Metal counterpart: disable Vulkan timestamp queries for command buffers (`gpu_start_time`
+    /// and `gpu_end_time` stay 0). Intended for CPU Vulkan drivers such as Mesa Lavapipe whose
+    /// `vkGetQueryPoolResults` stalls until the entire device goes idle, serializing completions
+    /// across queues. Defaults to `false` (timestamps enabled).
+    pub disable_timestamps: bool,
+    /// No Metal counterpart: expected GPU-run batching budget, in nanoseconds, for grouping
+    /// consecutive command buffers into one submission and bounding queued in-flight work.
+    /// `0` (the default) uses the runtime's default 16 ms budget.
+    pub group_run_nanos: u64,
+    /// No Metal counterpart: maximum total bytes of retired 2D textures (and their image views)
+    /// kept in the device's reuse pool. Entries are capped at 16 MiB and 128 textures, age out
+    /// after 30 seconds idle, and drain synchronously on device memory pressure and device
+    /// teardown. `0` (the default) disables texture pooling.
+    pub texture_pool_bytes: u64,
+    /// No Metal counterpart: when `true`, optimal textures use `VK_IMAGE_LAYOUT_GENERAL` as their
+    /// home and transfer layout instead of transitioning between `SHADER_READ_ONLY_OPTIMAL`,
+    /// `ATTACHMENT_OPTIMAL`, and `TRANSFER_*_OPTIMAL`. Intended for CPU Vulkan drivers such as
+    /// Mesa Lavapipe whose `vkCmdPipelineBarrier2` flushes and drains worker threads on every call
+    /// while ignoring image layouts. Defaults to `false`.
+    pub prefer_general_layout: bool,
     /// For the device tests: what the block-maker thread does with the internals asked of it,
     /// from its first work on.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -1139,9 +1164,16 @@ impl Device {
 
         // SAFETY: the device was made with one queue of `family`.
         let queue = Mutex::new(unsafe { device.get_device_queue(family, 0) });
-        let unified_memory = matches!(
+        let (unified_memory, cpu_icd) = (|kind| {
+            (
+                matches!(
+                    kind,
+                    vk::PhysicalDeviceType::INTEGRATED_GPU | vk::PhysicalDeviceType::CPU
+                ),
+                kind == vk::PhysicalDeviceType::CPU,
+            )
+        })(
             properties.properties.device_type,
-            vk::PhysicalDeviceType::INTEGRATED_GPU | vk::PhysicalDeviceType::CPU
         );
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         let unified_memory = unified_memory && !options.two_copies;
@@ -1262,7 +1294,7 @@ impl Device {
             })
             .fold(0, |bits, (index, _)| bits | 1 << index);
 
-        let work = Work::new();
+        let work = Work::new(options.group_run_nanos);
         let alignment = memory::buffer_alignment(&device);
         let pool = Pool::new(
             options.block_mappings,
@@ -1291,7 +1323,7 @@ impl Device {
             feedback_loop: capabilities.feedback_loop,
             loop_enable,
             tile_image_color_read: capabilities.tile_image_color_read,
-            unified_layouts: capabilities.unified_layouts,
+            unified_layouts: capabilities.unified_layouts || options.prefer_general_layout,
             raster_order: capabilities.raster_order,
             cache_control: capabilities
                 .features
@@ -1303,6 +1335,7 @@ impl Device {
             linear_plane_pitch: (capabilities.driver_bugs)
                 .contains(&crate::floor::DriverBug::LinearPlanePitch),
             fault,
+            cpu_icd,
             mesh,
             indirect,
             linear_attachments: (capabilities.features.linear_attachment).linear_color_attachment
@@ -1385,12 +1418,13 @@ impl Device {
             exports,
             claims: Mutex::new(HashMap::new()),
             places: Places::new(),
+            texture_pool: crate::texture_pool::TexturePool::new(options.texture_pool_bytes),
             filler: OnceLock::new(),
             recorders: Recorders::new(family),
             work,
             done,
             reaper,
-            stamps: StampPools::new(),
+            stamps: StampPools::new(options.disable_timestamps),
             occlusion: OcclusionPools::new(),
             buffer_sets: crate::bound::SetPools::new(crate::bound::Kind::Buffers),
             input_sets: crate::bound::SetPools::new(crate::bound::Kind::Inputs),
@@ -2629,6 +2663,7 @@ impl Drop for Core {
         // it, which may give a texture block back to the pool), and then the pools of the queues
         // still alive.
         self.reaper.drain(self);
+        self.texture_pool.drain(self, true);
         // SAFETY: the caches are the device's, and no creation runs: every handle is gone.
         unsafe { self.caches.close(&self.device, &self.counters) };
         // The store's removal thread, the one thread no stop ends, is waited for here, so every
