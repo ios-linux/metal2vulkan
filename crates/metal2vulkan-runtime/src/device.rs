@@ -747,6 +747,18 @@ pub struct DeviceOptions {
     /// Mesa Lavapipe whose `vkCmdPipelineBarrier2` flushes and drains worker threads on every call
     /// while ignoring image layouts. Defaults to `false`.
     pub prefer_general_layout: bool,
+    /// No Metal counterpart: when `true`, disables `VK_EXT_graphics_pipeline_library` even if the
+    /// Vulkan device advertises fast linking, compiling each render pipeline as one monolithic
+    /// `VkPipeline`. Intended for CPU Vulkan drivers such as Mesa Lavapipe where GPL keeps 3x
+    /// pipeline/NIR/LLVM objects resident and disables cross-stage VS/FS LLVM optimizations.
+    /// Defaults to `false`.
+    pub disable_pipeline_libraries: bool,
+    /// No Metal counterpart: when `true`, frees idle Vulkan memory allocations after the 250 ms
+    /// idle age without waiting for `IDLE_EVENTS` (1024) and caps idle long allocations at 32 MiB
+    /// instead of 256 MiB. Intended for CPU Vulkan drivers such as Mesa Lavapipe where
+    /// `vkFreeMemory` is host-memory release with microsecond latency (no eGPU BAR stall).
+    /// Defaults to `false`.
+    pub compact_idle_memory: bool,
     /// For the device tests: what the block-maker thread does with the internals asked of it,
     /// from its first work on.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -1058,19 +1070,29 @@ impl Device {
         if enabled(ash::ext::mesh_shader::NAME) {
             features = features.push_next(&mut mesh);
         }
-        if capabilities.pipeline_libraries {
+        let pipeline_libraries =
+            capabilities.pipeline_libraries && !options.disable_pipeline_libraries;
+        if pipeline_libraries {
             features = features.push_next(&mut graphics_pipeline_library);
         }
         // SAFETY: as for the floor check.
         let listed = unsafe { vk_instance.enumerate_device_extension_properties(raw) }
             .map_err(Error::vulkan("vkEnumerateDeviceExtensionProperties"))?;
+        let base_extensions: Vec<&std::ffi::CStr> = capabilities
+            .extensions
+            .iter()
+            .copied()
+            .filter(|name| {
+                pipeline_libraries || !floor::PIPELINE_LIBRARY_EXTENSIONS.contains(name)
+            })
+            .collect();
         // SAFETY: as for the floor check.
         let (extensions, mut links) = unsafe {
             extension::choose(
                 vk_instance,
                 raw,
                 &listed,
-                &capabilities.extensions,
+                &base_extensions,
                 &options.extensions,
             )
         };
@@ -1301,6 +1323,7 @@ impl Device {
             counters.clone(),
             granularity,
             alignment,
+            options.compact_idle_memory,
         );
         let submit_calls = Arc::new(SubmitCalls::new(counters.clone()));
         let reaper = Reaper::new(counters.clone());
@@ -1331,7 +1354,7 @@ impl Device {
                 .pipeline_creation_cache_control
                 == vk::TRUE,
             render_passes,
-            pipeline_libraries: capabilities.pipeline_libraries,
+            pipeline_libraries,
             linear_plane_pitch: (capabilities.driver_bugs)
                 .contains(&crate::floor::DriverBug::LinearPlanePitch),
             fault,

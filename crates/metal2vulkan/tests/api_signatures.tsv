@@ -1409,6 +1409,8 @@ field	metal2vulkan-runtime::DeviceLoss.call	pub call: &'static str
 field	metal2vulkan-runtime::DeviceLoss.fault	pub fault: Option<Box<DeviceFault>>
 field	metal2vulkan-runtime::DeviceLoss.result	pub result: vk::Result
 field	metal2vulkan-runtime::DeviceOptions.block_mappings	pub block_mappings: Option<Arc<dyn BlockMappings>>
+field	metal2vulkan-runtime::DeviceOptions.compact_idle_memory	pub compact_idle_memory: bool
+field	metal2vulkan-runtime::DeviceOptions.disable_pipeline_libraries	pub disable_pipeline_libraries: bool
 field	metal2vulkan-runtime::DeviceOptions.disable_timestamps	pub disable_timestamps: bool
 field	metal2vulkan-runtime::DeviceOptions.extensions	pub extensions: Vec<DeviceExtension>
 field	metal2vulkan-runtime::DeviceOptions.features	pub features: Vec<ConsumerFeature>

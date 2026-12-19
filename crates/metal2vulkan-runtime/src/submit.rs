@@ -640,7 +640,7 @@ impl Upload {
     /// `core`'s counters; the upload holds each image. Answers how many barriers it recorded but
     /// that second one ([`Metrics::texture_clear_barriers`](crate::Metrics::texture_clear_barriers)
     /// counts it), for a caller that counts them again.
-    fn home(&mut self, core: &Core, homes: &[Homing]) -> u64 {
+    fn home(&mut self, core: &Core, homes: &[Homing], defer_general_clear_barrier: bool) -> u64 {
         let (restored, homes): (Vec<&Homing>, Vec<&Homing>) =
             homes.iter().partition(|home| home.restore.is_some());
         let restores = self.restore(core, &restored);
@@ -681,6 +681,16 @@ impl Upload {
             // the transfer destination layout.
             unsafe { zeroing.record(device, self.command, zeros) };
             core.counters.texture_cleared(zeroing.bytes);
+        }
+        // P8-2: when every zeroed image is already in its GENERAL home layout and the caller will
+        // emit the trailing `Reach::Host` barrier before any subsequent command buffer runs, skip
+        // the redundant intermediate `TextureClearBarriers` drain.
+        if defer_general_clear_barrier
+            && zeroings
+                .iter()
+                .all(|zeroing| zeroing.home.old_layout == zeroing.home.new_layout)
+        {
+            return recorded;
         }
         let moves: Vec<_> = zeroings.iter().map(|zeroing| zeroing.home).collect();
         barrier(moves.as_slice(), &[]);
@@ -954,6 +964,15 @@ struct Batch {
     /// The first failed call recording a command buffer of moves that leads a segment of it
     /// (`crate::alias::stage`), which loses the device.
     lost: Option<DeviceLoss>,
+    /// Images already referenced by earlier segments staged into this batch (`Arc::as_ptr` as `usize`).
+    seen_images: std::collections::HashSet<usize>,
+    /// Whether any earlier segment in this batch reached unbound/bindless resources.
+    seen_unbound: bool,
+    /// Un-homed images whose first use in this batch is a full-extent `Clear`/`DontCare` pass
+    /// transitioning from `UNDEFINED`, mapped to the owning command buffer's commit `seq` so
+    /// `take_uploads` can skip their eager upload clear and attach them to that CB's segment 0
+    /// for fallback homing in [`withdraw`] if OOM drops the CB.
+    elided_homes: std::collections::HashMap<usize, u64>,
 }
 
 /// What a batch flushes before it is submitted, where the Shared type is not host-coherent
@@ -981,6 +1000,10 @@ pub(crate) struct Staged {
     pub(crate) seq: Option<u64>,
     pub(crate) counted: Vec<(Arc<EventInner>, u64)>,
     pub(crate) moves: Vec<vk::ImageMemoryBarrier2<'static>>,
+    /// Un-homed plain images whose eager `Upload::home` was elided because this segment's full-
+    /// extent overwrite pass transitions them from `UNDEFINED`; if [`withdraw`] drops this segment
+    /// on OOM, it records their full `Upload::home` clear and transition into `settles` instead.
+    pub(crate) elided_homes: Vec<Arc<Image>>,
 }
 
 /// One `VkSubmitInfo2` of a submission: the waits of its first segment, the commands of each of
@@ -1468,7 +1491,7 @@ impl Work {
                 _ => None,
             })
             .collect();
-        upload.home(core, &homes);
+        upload.home(core, &homes, false);
         record(device, upload);
         upload.writes = true;
         upload.entries += 1;
@@ -2291,6 +2314,8 @@ impl WorkState {
         released: &AtomicU64,
         value: u64,
         through: u64,
+        elided_homes: Option<&std::collections::HashMap<usize, u64>>,
+        mut claimed_elided: Option<&mut Vec<(u64, Arc<Image>)>>,
     ) -> Vec<Upload> {
         let within = (self.sealed.iter())
             .take_while(|upload| upload.number <= through)
@@ -2323,6 +2348,16 @@ impl WorkState {
                 }
             }
             for image in upload.homes.drain(..).filter_map(|home| home.upgrade()) {
+                if let Some(&owner_seq) =
+                    elided_homes.and_then(|map| map.get(&(Arc::as_ptr(&image) as usize)))
+                {
+                    if !image.claim_homed() {
+                        if let Some(out) = claimed_elided.as_deref_mut() {
+                            out.push((owner_seq, image));
+                        }
+                    }
+                    continue;
+                }
                 // One an upload copied to or from was moved before its copy, and is held.
                 if let Some(homing) = image.homing() {
                     homes.push(homing);
@@ -2727,6 +2762,9 @@ impl WorkState {
             handed: Vec::new(),
             flushes: None,
             lost: None,
+            seen_images: std::collections::HashSet::new(),
+            seen_unbound: false,
+            elided_homes: std::collections::HashMap::new(),
         });
         if leads {
             group.run = group.run.saturating_add(run.unwrap_or(u64::MAX));
@@ -2737,6 +2775,20 @@ impl WorkState {
                 group.unseen = 0;
             }
             group.unseen += 1;
+            if !pending.gpu.invalid_resource && !group.seen_unbound {
+                for image in &pending.gpu.first_overwrites {
+                    let key = Arc::as_ptr(image) as usize;
+                    if !group.seen_images.contains(&key) {
+                        group.elided_homes.entry(key).or_insert(pending.seq);
+                    }
+                }
+            }
+        }
+        group.seen_unbound |= pending.gpu.unbound.is_some();
+        for texture in pending.gpu.kept.textures.iter() {
+            if let Some(image) = texture.image_of() {
+                group.seen_images.insert(Arc::as_ptr(image) as usize);
+            }
         }
         group.leans.join(&segment.overs);
         if let Some(coherence::Recorded {
@@ -3024,7 +3076,22 @@ impl WorkState {
                 .filter(|(_, pending, _)| pending.gpu.unbound.is_some())
                 .map(|(_, pending, _)| (pending.seq, pending.value)),
         );
-        let uploads = self.take_uploads(core, released, uploaded, through);
+        let mut claimed_elided: Vec<(u64, Arc<Image>)> = Vec::new();
+        let uploads = self.take_uploads(
+            core,
+            released,
+            uploaded,
+            through,
+            Some(&batch.elided_homes),
+            Some(&mut claimed_elided),
+        );
+        for (owner_seq, image) in claimed_elided {
+            if let Some(staged) = batch.segments.iter_mut().find(|s| s.seq == Some(owner_seq)) {
+                staged.elided_homes.push(image);
+            } else {
+                debug_assert!(false, "elided home owner seq {owner_seq} missing from batch segments");
+            }
+        }
         Some((value, alone.then_some(uploaded), uploads, batch))
     }
 
@@ -3396,7 +3463,7 @@ fn pass<'a>(core: &'a Core, mut state: MutexGuard<'a, WorkState>) -> MutexGuard<
     }
     if state.flush > 0 && !sent {
         let (earlier, value) = (state.progress, state.progress + 1);
-        let uploads = state.take_uploads(core, &work.released, value, 0);
+        let uploads = state.take_uploads(core, &work.released, value, 0, None, None);
         if !uploads.is_empty() {
             state.progress = value;
             drop(state);
@@ -3469,6 +3536,9 @@ impl Batch {
             handed: Vec::new(),
             flushes: None,
             lost: None,
+            seen_images: std::collections::HashSet::new(),
+            seen_unbound: false,
+            elided_homes: std::collections::HashMap::new(),
         }
     }
 }
@@ -3733,7 +3803,13 @@ fn submit(
         // The moves home its taking left it (`WorkState::take_uploads`), recorded here, off the
         // work lock, after its calls' commands.
         let homes = std::mem::take(&mut last.homing);
-        let recorded = last.home(core, &homes);
+        let will_emit_trailing = sides
+            || last.writes
+            || !last.restores.is_empty()
+            || earlier
+                .iter()
+                .any(|u| u.writes || !u.restores.is_empty());
+        let recorded = last.home(core, &homes, will_emit_trailing);
         core.counters.count_by(Metric::SubmitBarriers, recorded);
         for upload in &mut *earlier {
             // The upload's command buffer was recording under the work lock, which `close` took
@@ -4310,30 +4386,49 @@ fn withdraw(
         }
         counted.append(&mut staged.counted);
         staged.command = None;
-        if staged.moves.is_empty() || ok.is_err() {
+        if (staged.moves.is_empty() && staged.elided_homes.is_empty()) || ok.is_err() {
             continue;
         }
         let moves = &staged.moves;
-        // Its moves recorded, the upload ended, and only then counted (`record::retried`).
+        let elided_homes = &staged.elided_homes;
+        // Its moves (and any elided-home fallback transitions/clears) recorded, the upload ended,
+        // and only then counted (`record::retried`).
         let recorded = record::retried(core, || {
-            let upload = Upload::begin(core, 0)?;
+            let mut upload = Upload::begin(core, 0)?;
             let mut counts = Vec::new();
-            // SAFETY: the upload's command buffer is recording, and only the submit thread has
-            // it; the command buffer withdrawn keeps each texture until it retires, at its part's
-            // value or later, after this upload in that part; a move from undefined names no
-            // layout the image must be in.
-            unsafe {
-                alias::record(
-                    device,
-                    upload.command,
-                    moves,
-                    Metric::UploadBarriers,
-                    &mut |metric| counts.push(metric),
-                );
+            if !moves.is_empty() {
+                // SAFETY: the upload's command buffer is recording, and only the submit thread has
+                // it; the command buffer withdrawn keeps each texture until it retires, at its
+                // part's value or later, after this upload in that part; a move from undefined
+                // names no layout the image must be in.
+                unsafe {
+                    alias::record(
+                        device,
+                        upload.command,
+                        moves,
+                        Metric::UploadBarriers,
+                        &mut |metric| counts.push(metric),
+                    );
+                }
             }
-            upload.ended(core).map(|upload| (upload, counts))
+            let mut home_barriers = 0;
+            if !elided_homes.is_empty() {
+                let homings: Vec<Homing> = elided_homes
+                    .iter()
+                    .filter_map(|image| image.rehoming())
+                    .collect();
+                if !homings.is_empty() {
+                    home_barriers = upload.home(core, &homings, false);
+                    upload
+                        .held
+                        .extend(elided_homes.iter().cloned().map(Held::Texture));
+                }
+            }
+            upload
+                .ended(core)
+                .map(|upload| (upload, counts, home_barriers))
         });
-        let (upload, counts) = match recorded {
+        let (upload, counts, home_barriers) = match recorded {
             Ok(recorded) => recorded,
             Err(loss) => {
                 ok = Err(loss);
@@ -4345,6 +4440,9 @@ fn withdraw(
             if matches!(metric, Metric::UploadBarriers) {
                 core.counters.count(Metric::SubmitBarriers);
             }
+        }
+        if home_barriers > 0 {
+            core.counters.count_by(Metric::SubmitBarriers, home_barriers);
         }
         staged.command =
             Some(vk::CommandBufferSubmitInfo::default().command_buffer(upload.command));

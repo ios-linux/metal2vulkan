@@ -888,11 +888,11 @@ impl Indirect {
     /// On the idle rule's pass `pass`: the oldest idle region, taken out, where the pass finds it
     /// due ([`memory::idle_due`]), as it finds every idle region for a call short of memory and
     /// once the device is quiet; else when it will be (`Err`). `None` where no region is idle.
-    pub(crate) fn due(&self, pass: memory::Pass) -> Option<Result<Region, memory::Wake>> {
+    pub(crate) fn due(&self, pass: memory::Pass, idle_events: u64) -> Option<Result<Region, memory::Wake>> {
         let mut idle = lock(&self.regions);
         let since = idle.first()?.idle_since;
         let due = match pass {
-            memory::Pass::At(now) => memory::idle_due(since, now),
+            memory::Pass::At(now) => memory::idle_due_with(since, now, idle_events),
             memory::Pass::Short | memory::Pass::Quiet => memory::Due::Now,
         };
         Some(match due {

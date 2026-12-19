@@ -220,9 +220,17 @@ pub(crate) enum Due {
 /// The idle rule's clock, the one clock for everything the runtime keeps idle: what became idle
 /// at `since` and stayed idle is due at `now` once both [`IDLE_AGE_NANOS`] of host time and
 /// [`IDLE_EVENTS`] of the device's events have passed since.
+#[cfg(test)]
 pub(crate) fn idle_due(since: Stamp, now: Stamp) -> Due {
+    idle_due_with(since, now, IDLE_EVENTS)
+}
+
+/// Evaluates whether an idle item stamped at `since` is due at `now` given `idle_events`
+/// (`IDLE_EVENTS` by default, or `0` for time-only eviction when
+/// `DeviceOptions::compact_idle_memory` is enabled on CPU Vulkan ICDs).
+pub(crate) fn idle_due_with(since: Stamp, now: Stamp, idle_events: u64) -> Due {
     let at = since.at.saturating_add(IDLE_AGE_NANOS);
-    let events = since.events.saturating_add(IDLE_EVENTS);
+    let events = since.events.saturating_add(idle_events);
     if now.at < at {
         Due::At(at)
     } else if now.events < events {
@@ -231,6 +239,9 @@ pub(crate) fn idle_due(since: Stamp, now: Stamp) -> Due {
         Due::Now
     }
 }
+
+/// Compact idle long-allocation cap (32 MiB) when `DeviceOptions::compact_idle_memory` is enabled.
+const COMPACT_IDLE_LONG_BYTES: u64 = 32 << 20;
 
 /// What a pass of the idle rule weighs ([`idle_step`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1036,6 +1047,12 @@ pub(crate) struct Pool {
     /// The alignment of a buffer of the pool's usage, which Vulkan holds the same for every such
     /// buffer.
     alignment: u64,
+    /// Minimum device events elapsed before an idle allocation is freed (`IDLE_EVENTS` by default;
+    /// `0` when `DeviceOptions::compact_idle_memory` is enabled).
+    idle_events: u64,
+    /// Maximum retained idle long-allocation bytes (`IDLE_LONG_BYTES` by default; 32 MiB when
+    /// `DeviceOptions::compact_idle_memory` is enabled).
+    idle_long_bytes: u64,
     /// For the device tests: each idle allocation the block-maker thread freed, as when it became
     /// idle, when its free began and when it ended, in nanoseconds of
     /// [`host_time`](crate::host_time).
@@ -1495,6 +1512,7 @@ impl Pool {
         counters: Counters,
         granularity: u64,
         alignment: u64,
+        compact_idle_memory: bool,
     ) -> Pool {
         Pool {
             state: Mutex::new(State {
@@ -1557,6 +1575,12 @@ impl Pool {
             counters,
             granule: GRANULE.max(granularity.next_power_of_two()),
             alignment,
+            idle_events: if compact_idle_memory { 0 } else { IDLE_EVENTS },
+            idle_long_bytes: if compact_idle_memory {
+                COMPACT_IDLE_LONG_BYTES
+            } else {
+                IDLE_LONG_BYTES
+            },
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             frees: Mutex::new(Vec::new()),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -2489,7 +2513,10 @@ impl Pool {
         match pass {
             Pass::Short => Rule::Free(memory, Cause::Short),
             Pass::Quiet => Rule::Free(memory, Cause::Quiet),
-            Pass::At(now) => match (state.over_bound(class), idle_due(since, now)) {
+            Pass::At(now) => match (
+                state.over_bound(class, self.idle_long_bytes),
+                idle_due_with(since, now, self.idle_events),
+            ) {
                 (Some(long), _) => Rule::Free(long, Cause::OverBound),
                 (None, Due::Now) => Rule::Free(memory, Cause::PassedOver),
                 (None, due) => Rule::KeepUntil(Wake::of(due)),
@@ -2818,13 +2845,13 @@ impl State {
     }
 
     /// Where the idle long allocations of `class`, each longer than [`ALLOCATION_LEN`], hold more
-    /// than [`IDLE_LONG_BYTES`]: the oldest of them, never the newest.
-    fn over_bound(&self, class: MemoryClass) -> Option<vk::DeviceMemory> {
+    /// than `limit`: the oldest of them, never the newest.
+    fn over_bound(&self, class: MemoryClass, limit: u64) -> Option<vk::DeviceMemory> {
         let idle_long = (self.allocations[class.index()].iter()).filter(|allocation| {
             allocation.live == 0 && !allocation.retiring && !allocation.unit()
         });
         let bytes: u64 = idle_long.clone().map(|allocation| allocation.len).sum();
-        if bytes <= IDLE_LONG_BYTES {
+        if bytes <= limit {
             return None;
         }
         let age =
@@ -3369,7 +3396,7 @@ fn idle_step<'a>(
 ) -> (MutexGuard<'a, State>, Idle) {
     let pool = &core.pool;
     let mut wake = Wake::default();
-    match (core.indirect.as_ref()).and_then(|indirect| indirect.due(pass)) {
+    match (core.indirect.as_ref()).and_then(|indirect| indirect.due(pass, pool.idle_events)) {
         Some(Ok(region)) => {
             let free = Freeing::begin(pool, &mut state);
             drop(state);
@@ -3381,7 +3408,7 @@ fn idle_step<'a>(
         Some(Err(due)) => wake = wake.min(due),
         None => {}
     }
-    match core.ring.due(pass) {
+    match core.ring.due(pass, pool.idle_events) {
         Some(Ok(block)) => {
             // Out of the ring: its gauge falls with the ring's blocks, before the free.
             core.counters.fall(Gauge::RingBlocks);

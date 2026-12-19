@@ -1471,6 +1471,87 @@ fn begin(
     if !core.feedback_loop {
         pass.objects = Some(crate::render_pass::begun(core, &pass)?);
     }
+    // P3-3: Identify un-homed single-mip/single-layer 2D textures not yet kept by any earlier
+    // encoder in this command buffer whose first use here is a full-extent `CLEAR` or `DONT_CARE`
+    // pass covering all aspects. We only record `first_overwrites` and emit `UNDEFINED -> t.layout`
+    // after `ordered_command()?` and all fallible setup succeed (and only if still in segment 0).
+    let mut elided_candidates: Vec<(usize, Arc<crate::texture::Image>)> = Vec::new();
+    if building.is_first_segment() && !building.has_unbound() && pass.layers == 1 {
+        let overwrites = |load: vk::AttachmentLoadOp| {
+            matches!(load, vk::AttachmentLoadOp::CLEAR | vk::AttachmentLoadOp::DONT_CARE)
+        };
+        let mut try_elide = |t: &Target, expected_aspects: vk::ImageAspectFlags| {
+            if t.stand_in.is_some()
+                || t.ycbcr.is_some()
+                || !t.texture.has_zero()
+                || t.texture.is_homed()
+                || !t.texture.is_single_2d()
+                || t.texture.image_aspects() != expected_aspects
+                || pass.area != t.attachment.extent
+                || pass.reach != t.attachment.extent
+                || pass.render_area.offset.x != 0
+                || pass.render_area.offset.y != 0
+                || pass.render_area.extent.width != t.attachment.extent[0]
+                || pass.render_area.extent.height != t.attachment.extent[1]
+            {
+                return;
+            }
+            let Some(image) = t.texture.image_arc() else {
+                return;
+            };
+            if building.keeps_image(image) {
+                return;
+            }
+            let key = Arc::as_ptr(image) as usize;
+            let unique_target = pass
+                .targets()
+                .filter(|other| {
+                    other
+                        .texture
+                        .image_arc()
+                        .is_some_and(|held| Arc::as_ptr(held) as usize == key)
+                })
+                .count()
+                == 1;
+            let unique_resolve = !pass.resolving
+                || !pass.resolves().any(|r| {
+                    r.texture
+                        .image_arc()
+                        .is_some_and(|held| Arc::as_ptr(held) as usize == key)
+                });
+            if unique_target
+                && unique_resolve
+                && !elided_candidates.iter().any(|(k, _)| *k == key)
+            {
+                elided_candidates.push((key, Arc::clone(image)));
+            }
+        };
+        for t in pass.colors.iter().flatten() {
+            if overwrites(t.load) {
+                try_elide(t, vk::ImageAspectFlags::COLOR);
+            }
+        }
+        match (&pass.depth, &pass.stencil) {
+            (Some(d), Some(s))
+                if d.texture
+                    .image_arc()
+                    .zip(s.texture.image_arc())
+                    .is_some_and(|(di, si)| Arc::ptr_eq(di, si)) =>
+            {
+                if overwrites(d.load) && overwrites(s.load) {
+                    try_elide(d, vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL);
+                }
+            }
+            (depth, stencil) => {
+                if let Some(d) = depth.as_ref().filter(|d| overwrites(d.load)) {
+                    try_elide(d, vk::ImageAspectFlags::DEPTH);
+                }
+                if let Some(s) = stencil.as_ref().filter(|s| overwrites(s.load)) {
+                    try_elide(s, vk::ImageAspectFlags::STENCIL);
+                }
+            }
+        }
+    }
     // The attachments, and where the pass resolves the resolve textures, which the pass writes:
     // a pass that resolves nothing walks no resolve.
     let resolves = || {
@@ -1559,6 +1640,15 @@ fn begin(
         // SAFETY: `command` is the current segment's, recording outside any rendering.
         unsafe { building.bind_planes(core, command, vk::PipelineBindPoint::GRAPHICS) }?;
     }
+    // P3-3: Commit first-overwrite candidates only after `ordered_command()` and all fallible
+    // checks have succeeded, and only when the pass actually landed in segment 0.
+    let mut elided_zero: Vec<usize> = Vec::new();
+    if building.is_first_segment() && !elided_candidates.is_empty() {
+        for (key, image) in elided_candidates {
+            elided_zero.push(key);
+            building.record_first_overwrite(image);
+        }
+    }
     // The attachments and resolve textures the pass writes, marked after `ordered_command`, which
     // may have split the recording at a signal: the marks are the pass's own segment's
     // (`crate::over::ManagedOvers`). YCbCr planes are marked in `end()` after the store draws.
@@ -1588,10 +1678,28 @@ fn begin(
     building.overs_after(overs_after(), false);
     building.count(Metric::Passes);
     let earlier = [memory_barrier(Reach::Commands)];
-    let mut away: Vec<vk::ImageMemoryBarrier2> = (pass.targets())
-        .filter(|t| t.moves())
-        .map(|t| t.barrier(t.attachment.home, t.layout))
-        .collect();
+    let mut away: Vec<vk::ImageMemoryBarrier2> = Vec::new();
+    let mut emitted_elided: Vec<usize> = Vec::new();
+    for t in pass.targets() {
+        let elided_key = t
+            .texture
+            .image_arc()
+            .map(|image| Arc::as_ptr(image) as usize)
+            .filter(|key| elided_zero.contains(key));
+        if let Some(key) = elided_key {
+            if !emitted_elided.contains(&key) {
+                emitted_elided.push(key);
+                away.push(layout_barrier(
+                    t.attachment.image,
+                    t.texture.whole(),
+                    vk::ImageLayout::UNDEFINED,
+                    t.layout,
+                ));
+            }
+        } else if t.moves() {
+            away.push(t.barrier(t.attachment.home, t.layout));
+        }
+    }
     if pass.resolving {
         away.extend(
             (pass.resolves())

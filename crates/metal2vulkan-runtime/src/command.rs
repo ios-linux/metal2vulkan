@@ -498,6 +498,11 @@ pub(crate) struct Gpu {
     /// The first of its commands that may reach a resource past what it keeps
     /// ([`Building::reaches_unbound`]); None where every command reaches only what it keeps.
     pub(crate) unbound: Option<Unbound>,
+    /// Images whose very first use in segment 0 of this command buffer is a full-extent
+    /// `LoadAction::Clear` or `LoadAction::DontCare` render pass transitioning from `UNDEFINED`.
+    /// When the submit thread sees no earlier command in the same batch reading the image, it
+    /// skips the eager `Upload::home` clear and marks the image homed (`Image::claim_homed`).
+    pub(crate) first_overwrites: Vec<Arc<Image>>,
 }
 
 /// What makes a command buffer reach a resource past the objects it keeps ([`Gpu::kept`],
@@ -690,6 +695,7 @@ impl CommandBuffer {
                             coherence,
                             invalid_resource: false,
                             unbound: None,
+                            first_overwrites: Vec::new(),
                         },
                         handlers: Handlers {
                             scheduled: Vec::new(),
@@ -1897,6 +1903,39 @@ impl Building {
         self.gpu.coherence.as_deref_mut()
     }
 
+    /// Whether the encoder is still recording into the command buffer's first segment (segment 0).
+    pub(crate) fn is_first_segment(&self) -> bool {
+        self.gpu.segments.len() == 1
+    }
+
+    /// Whether an earlier command in this command buffer may have accessed unbound/bindless
+    /// resources (argument buffers, indirect command buffers, or `reads_unbound`/`writes_unbound`).
+    pub(crate) fn has_unbound(&self) -> bool {
+        self.gpu.unbound.is_some() || self.reads_unbound || self.writes_unbound
+    }
+
+    /// Whether any earlier command in this command buffer has already referenced `image`.
+    pub(crate) fn keeps_image(&self, image: &Arc<Image>) -> bool {
+        self.gpu
+            .kept
+            .textures
+            .iter()
+            .any(|texture| texture.image_of().is_some_and(|held| Arc::ptr_eq(held, image)))
+            || self.gpu.images.iter().any(|held| Arc::ptr_eq(held, image))
+    }
+
+    /// Records `image` as fully overwritten before any prior use in segment 0 of this command buffer.
+    pub(crate) fn record_first_overwrite(&mut self, image: Arc<Image>) {
+        if !self
+            .gpu
+            .first_overwrites
+            .iter()
+            .any(|held| Arc::ptr_eq(held, &image))
+        {
+            self.gpu.first_overwrites.push(image);
+        }
+    }
+
     /// A dispatch wrote: an indirect dispatch after it needs a barrier that reaches its
     /// argument read.
     pub(crate) fn wrote(&mut self) {
@@ -2973,6 +3012,7 @@ pub(crate) fn retire(
         coherence: _,
         invalid_resource: _,
         unbound: _,
+        first_overwrites,
     } = gpu;
     drop((
         segments,
@@ -2983,6 +3023,7 @@ pub(crate) fn retire(
         fences,
         executed,
         render_passes,
+        first_overwrites,
     ));
     kept.clear();
     inner.queue.release(kept);

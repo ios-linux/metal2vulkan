@@ -401,7 +401,7 @@ impl Ring {
     /// the first meets it, or a block is being made. A block that does not meet the fewest free
     /// chunks now meets it in this idle time no more: the ring's fewest free chunks since only
     /// fall.
-    pub(crate) fn due(&self, pass: Pass) -> Option<Result<memory::Loose, Wake>> {
+    pub(crate) fn due(&self, pass: Pass, idle_events: u64) -> Option<Result<memory::Loose, Wake>> {
         let mut state = lock(&self.state);
         if state.next != Next::Unasked {
             return None;
@@ -416,7 +416,7 @@ impl Ring {
                 continue;
             }
             let due = match pass {
-                Pass::At(now) => memory::idle_due(idle.since, now),
+                Pass::At(now) => memory::idle_due_with(idle.since, now, idle_events),
                 Pass::Short | Pass::Quiet => Due::Now,
             };
             match due {

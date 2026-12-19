@@ -1373,6 +1373,13 @@ impl Image {
         !self.homed.load(Ordering::Relaxed)
     }
 
+    /// Marks the image as moved out of its initial layout by a full-extent overwrite pass in the
+    /// submitted command buffer so `WorkState::take_uploads` skips the eager upload clear and move
+    /// home.
+    pub(crate) fn claim_homed(&self) -> bool {
+        self.homed.swap(true, Ordering::Relaxed)
+    }
+
     /// The image's move from the layout it is made in to its home layout, where no upload has
     /// recorded it yet: recorded once, by the upload that is to hold the image (a drawable's once
     /// for each acquire, [`Work::home`](crate::submit::Work::home)), with its zeroing between
@@ -1383,6 +1390,20 @@ impl Image {
         if self.surface() || self.homed.swap(true, Ordering::Relaxed) {
             return None;
         }
+        Some(self.build_homing())
+    }
+
+    /// Rebuilds the move home (and zeroing) for a plain image whose eager `Upload::home` was
+    /// elided via [`claim_homed`](Self::claim_homed), when the owning command buffer is withdrawn
+    /// on OOM before executing its `UNDEFINED -> layout` pass ([`crate::submit::withdraw`]).
+    pub(crate) fn rehoming(&self) -> Option<Homing> {
+        if self.surface() || self.imported.is_some() {
+            return None;
+        }
+        Some(self.build_homing())
+    }
+
+    fn build_homing(&self) -> Homing {
         // A drawable's image moves home at each acquire: from the present layout after a present.
         // The consumer waited for the acquire's fence, so the presentation engine's reads are
         // done and nothing earlier needs waiting for.
@@ -1426,12 +1447,12 @@ impl Image {
                 } else {
                     first
                 };
-                return Some(Homing {
+                return Homing {
                     first,
                     buffer: None,
                     zero: None,
                     restore: None,
-                });
+                };
             };
             let (buffer, offset, size) = (imported.buffer, imported.offset, imported.size);
             let Keep::Restore {
@@ -1454,14 +1475,14 @@ impl Image {
                     .buffer(buffer)
                     .offset(offset)
                     .size(size);
-                return Some(Homing {
+                return Homing {
                     first: first
                         .src_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
                         .dst_queue_family_index(family),
                     buffer: Some(acquire),
                     zero: None,
                     restore: None,
-                });
+                };
             };
             // Over host memory's import, which has no other side to acquire from, the move out of
             // the undefined layout "may" discard the bytes (Vulkan 1.4, section 7.1.1): it comes
@@ -1475,7 +1496,7 @@ impl Image {
                     "an image moves home once, and its move home alone takes its save block"
                 )
             };
-            return Some(Homing {
+            return Homing {
                 first: first
                     .src_stage_mask(vk::PipelineStageFlags2::COPY)
                     .dst_stage_mask(vk::PipelineStageFlags2::COPY)
@@ -1491,13 +1512,13 @@ impl Image {
                     class: *class,
                     shared: Arc::clone(shared),
                 }),
-            });
+            };
         };
         // Cleared or copied over in the transfer destination layout (or home, where a copy names
         // the image there), then moved home: the clears and copies are transfers
         // (`VK_PIPELINE_STAGE_2_CLEAR_BIT` is in `ALL_TRANSFER`).
         let transfer = self.copy_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL);
-        Some(Homing {
+        Homing {
             first: barrier
                 .src_stage_mask(vk::PipelineStageFlags2::NONE)
                 .src_access_mask(vk::AccessFlags2::NONE)
@@ -1521,7 +1542,7 @@ impl Image {
                     .new_layout(self.home),
             }),
             restore: None,
-        })
+        }
     }
 
     /// Whether its move home copies from the zero source ([`Zero::Copy`]).
@@ -8549,6 +8570,47 @@ pub(crate) trait TextureObject {
     /// ([`texels`](Self::texels)).
     fn image(&self) -> vk::Image {
         self.object().imaged().image
+    }
+
+    /// The underlying image handle, or `None` for a texture buffer.
+    fn image_arc(&self) -> Option<&Arc<Image>> {
+        self.object().image_of()
+    }
+
+    /// Whether the underlying root image is a single-mip, single-layer 2D (or 2D multisample) image.
+    fn is_single_2d(&self) -> bool {
+        let root = match &self.object().view {
+            Some(view) => &view.parent.descriptor,
+            None => &self.object().descriptor,
+        };
+        root.mipmap_level_count == 1
+            && root.array_length == 1
+            && root.depth == 1
+            && matches!(
+                root.texture_type,
+                TextureType::Type2D | TextureType::Type2DMultisample
+            )
+    }
+
+    /// Whether the underlying image queues an initial zeroing clear on its first move home.
+    fn has_zero(&self) -> bool {
+        self.object()
+            .image_of()
+            .is_some_and(|image| image.zero.is_some())
+    }
+
+    /// Whether the underlying image has already been moved out of its initial layout.
+    fn is_homed(&self) -> bool {
+        self.object()
+            .image_of()
+            .is_some_and(|image| image.homed.load(Ordering::Relaxed))
+    }
+
+    /// Every aspect of the underlying image's format.
+    fn image_aspects(&self) -> vk::ImageAspectFlags {
+        self.object()
+            .image_of()
+            .map_or(vk::ImageAspectFlags::empty(), |image| image.aspects)
     }
 
     /// Whether it is a texture buffer, whose texels are its buffer's bytes, read through a buffer
