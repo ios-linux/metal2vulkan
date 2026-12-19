@@ -876,6 +876,11 @@ pub(crate) struct Image {
     /// the view a draw reads an attachment through (`attachment_reads`), which a colour render
     /// target not read has for that alone.
     sampled: Option<vk::ImageView>,
+    /// `sampled` satisfies every Vulkan render-pass attachment-view invariant (single-mip,
+    /// single-layer 2D color image, explicit `(0..1, 0..1)` subresource range, identity swizzle,
+    /// full image aspects, `COLOR_ATTACHMENT` usage, and no restricted view usage) and can be
+    /// reused directly by [`TextureObject::attachment_view`] with `Attachment.held = None`.
+    sampled_is_attachment: bool,
     /// The view of the storage-texture array's element, where shaders write it and the device
     /// stores its format through a storage image without a format. Non-heap textures defer creating
     /// this `VkImageView` until [`TextureObject::ensure_storage_view`] is called on first storage
@@ -934,6 +939,11 @@ pub(crate) struct Image {
     /// is, and how its move home keeps the bytes there ([`Imported`]). `None` for every other
     /// image.
     imported: Option<Imported>,
+    /// Sticky hint set once a draw reads this image as an attachment via the feedback loop
+    /// (`RenderCommandEncoder::feedback_moves`), letting subsequent render passes open directly
+    /// in `ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT` without a mid-pass `vkCmdEndRendering` interrupt
+    /// (P3-1). Carried across [`crate::texture_pool::TexturePool`] reuse.
+    feedback_hint: AtomicBool,
     /// An upload recorded its move from `first` to `home`. Read and set under the work lock. A
     /// Direct3D 11 plane is made with it set: it owes no move, as each acquire takes it from the
     /// general layout ([`handed`](Self::handed)). So is a heap texture's image placed over another
@@ -1373,6 +1383,16 @@ impl Image {
         !self.homed.load(Ordering::Relaxed)
     }
 
+    /// Whether the image was previously moved into the feedback layout (P3-1).
+    pub(crate) fn feedback_hint(&self) -> bool {
+        self.feedback_hint.load(Ordering::Relaxed)
+    }
+
+    /// Marks the image as previously moved into the feedback layout (P3-1).
+    pub(crate) fn set_feedback_hint(&self) {
+        self.feedback_hint.store(true, Ordering::Relaxed);
+    }
+
     /// Marks the image as moved out of its initial layout by a full-extent overwrite pass in the
     /// submitted command buffer so `WorkState::take_uploads` skips the eager upload clear and move
     /// home.
@@ -1645,7 +1665,7 @@ impl Image {
         let (d, shape, plan) = &shadowing.made;
         // SAFETY: the device is live, and the texture's plan checked the shadow's usage against
         // its image format query for the shape (`plan`).
-        let (image, backing, bytes, _, _) = unsafe { make(core, d, shape, plan, Bind::Pooled) }
+        let (image, backing, bytes, _, _, _) = unsafe { make(core, d, shape, plan, Bind::Pooled) }
             .map_err(|unmade| unmade.error(d))?;
         core.counters.rise(Gauge::Shadows);
         core.counters.rise_by(Gauge::ShadowBytes, bytes);
@@ -1655,6 +1675,7 @@ impl Image {
             backing,
             bytes,
             sampled: None,
+            sampled_is_attachment: false,
             storage: Mutex::new(None),
             storage_spec: None,
             pool_key: None,
@@ -1671,6 +1692,7 @@ impl Image {
             cube: plan.cube,
             stand_ins: None,
             first: vk::ImageLayout::UNDEFINED,
+            feedback_hint: AtomicBool::new(false),
             homed: AtomicBool::new(false),
             released: Mutex::new(None),
             zero: None,
@@ -1715,6 +1737,8 @@ impl Drop for Image {
                         self.backing,
                         self.bytes,
                         [self.sampled, storage],
+                        self.sampled_is_attachment,
+                        self.feedback_hint.load(Ordering::Relaxed),
                     )))
                 }
                 _ => Free::Texture {
@@ -2541,12 +2565,12 @@ impl Device {
         let mut made = Made::default();
         // SAFETY: the image is the device's and bound (the caller's contract), of the plan's
         // format, and has the plan's usage.
-        let views = unsafe { made.views(core, image, &shape, &plan, plan.usage, false) };
+        let views = unsafe { made.views(core, image, &shape, &plan, plan.usage, false, true) };
         if views.is_err() {
             // SAFETY: nothing else holds the views; `made` holds no image.
             unsafe { made.destroy(core) };
         }
-        let (sampled, storage) = views?;
+        let (sampled, storage, sampled_is_attachment) = views?;
         // Without the loop, a colour render target whose swapchain gives its images the input
         // attachment usage is its own input in a render pass object's subpass, at home in the
         // general layout, the one such a pass renders it in (`crate::render_pass`).
@@ -2566,6 +2590,7 @@ impl Device {
             backing: Backing::Drawable,
             bytes: 0,
             sampled,
+            sampled_is_attachment,
             storage: Mutex::new(storage),
             storage_spec: None,
             pool_key: None,
@@ -2582,6 +2607,7 @@ impl Device {
             cube: false,
             stand_ins: None,
             first: vk::ImageLayout::UNDEFINED,
+            feedback_hint: AtomicBool::new(false),
             // No move home until the consumer acquires it.
             homed: AtomicBool::new(true),
             released: Mutex::new(None),
@@ -2908,15 +2934,22 @@ impl Device {
         let defer_storage = can_defer_storage && answered.is_none() && plan.storage;
         // Where the linear image with the feedback usage does not lie as the texture's bytes do,
         // the one without it may: a draw then reads it through its shadow (`Plan::linear_loop`).
-        let mut made = match pool_key.and_then(|key| core.texture_pool.take(key)) {
-            Some(recycled) => Ok(recycled.into_objects()),
-            None => without_loop_where_unfit(&mut plan, |plan| {
-                // SAFETY: the device is live, and `plan` was checked against its image format query
-                // (a retry's without the usages its query was asked with first); a heap's or a
-                // buffer's block is the device's, and the texture holds it.
-                unsafe { make_inner(core, &d, &shape, plan, bind, defer_storage) }
-            }),
-        };
+        let (mut made, recycled_feedback_hint) =
+            match pool_key.and_then(|key| core.texture_pool.take(key)) {
+                Some(recycled) => {
+                    let (objects, hint) = recycled.into_objects();
+                    (Ok(objects), hint)
+                }
+                None => (
+                    without_loop_where_unfit(&mut plan, |plan| {
+                        // SAFETY: the device is live, and `plan` was checked against its image format query
+                        // (a retry's without the usages its query was asked with first); a heap's or a
+                        // buffer's block is the device's, and the texture holds it.
+                        unsafe { make_inner(core, &d, &shape, plan, bind, defer_storage) }
+                    }),
+                    false,
+                ),
+            };
         // Where the device's linear image does not take the texture's layout, an image of its own
         // that the submissions copy the bytes into and back, or, asked in place alone, none.
         if let (Err(Unmade::Unfit(cause)), Some(named)) = (&made, &mut named) {
@@ -2930,7 +2963,8 @@ impl Device {
             // SAFETY: as above.
             made = unsafe { make_inner(core, &d, &shape, &plan, Bind::Pooled, defer_storage) };
         }
-        let (image, backing, bytes, sampled, storage) = made.map_err(|unmade| unmade.error(&d))?;
+        let (image, backing, bytes, sampled, storage, sampled_is_attachment) =
+            made.map_err(|unmade| unmade.error(&d))?;
         let fresh_host = fresh
             && matches!(laid, Some(Laid::HostMemory { .. }))
             && named.as_ref().is_some_and(|n| n.form == Form::InPlace);
@@ -3049,6 +3083,7 @@ impl Device {
             backing,
             bytes,
             sampled,
+            sampled_is_attachment,
             storage: Mutex::new(storage),
             storage_spec,
             pool_key,
@@ -3076,6 +3111,7 @@ impl Device {
             stand_ins: None,
             first,
             imported,
+            feedback_hint: AtomicBool::new(recycled_feedback_hint),
             // Unmoved, it owes the uploads no move (`crate::alias`).
             homed: AtomicBool::new(unmoved),
             released: Mutex::new(None),
@@ -5430,14 +5466,34 @@ fn whole(aspects: vk::ImageAspectFlags) -> vk::ImageSubresourceRange {
     }
 }
 
-/// The image, its memory and the memory's bytes, and its views (the sampled view and the storage
-/// view).
+/// Whether `components` maps every channel to itself (`IDENTITY` or its own channel swizzle).
+fn is_identity_component_mapping(components: vk::ComponentMapping) -> bool {
+    use vk::ComponentSwizzle as C;
+    matches!(components.r, C::IDENTITY | C::R)
+        && matches!(components.g, C::IDENTITY | C::G)
+        && matches!(components.b, C::IDENTITY | C::B)
+        && matches!(components.a, C::IDENTITY | C::A)
+}
+
+/// Canonicalizes an identity component mapping to all `IDENTITY` so a sampled `VkImageView`
+/// satisfies Vulkan's attachment-view identity swizzle requirement.
+fn normalize_component_mapping(components: vk::ComponentMapping) -> vk::ComponentMapping {
+    if is_identity_component_mapping(components) {
+        vk::ComponentMapping::default()
+    } else {
+        components
+    }
+}
+
+/// The image, its memory and the memory's bytes, its views (the sampled view and the storage
+/// view), and whether the sampled view can be reused directly as a 2D color attachment view.
 type Objects = (
     vk::Image,
     Backing,
     u64,
     Option<vk::ImageView>,
     Option<vk::ImageView>,
+    bool,
 );
 
 /// Why [`make`] made no image.
@@ -5555,7 +5611,7 @@ fn second_plane(
     size_within(shape.extent, shape.layers, &properties)?;
     // SAFETY: the device is live, and its image format query makes the plan's image over the
     // shape.
-    let (image, backing, bytes, sampled, _) =
+    let (image, backing, bytes, sampled, _, _) =
         unsafe { make(core, d, shape, plan, bind) }.map_err(|unmade| unmade.error(d))?;
     core.counters.rise(Gauge::Textures);
     let plane = Arc::new(Image {
@@ -5564,6 +5620,7 @@ fn second_plane(
         backing,
         bytes,
         sampled,
+        sampled_is_attachment: false,
         storage: Mutex::new(None),
         storage_spec: None,
         pool_key: None,
@@ -5580,6 +5637,7 @@ fn second_plane(
         cube: false,
         stand_ins: None,
         first: vk::ImageLayout::UNDEFINED,
+        feedback_hint: AtomicBool::new(false),
         homed: AtomicBool::new(false),
         released: Mutex::new(None),
         zero: zeroed.then(|| Zero::of(plan, d.mipmap_level_count, shape)),
@@ -6625,9 +6683,20 @@ impl Made {
         bound.map_err(Error::vulkan("vkBindImageMemory"))?;
         // SAFETY: the image is bound, of the plan's format, and has `info`'s usage.
         let usage = info.usage;
-        let (sampled, storage) =
-            unsafe { self.views(core, image, shape, plan, usage, defer_storage) }?;
-        Ok((image, backing, requirements.size, sampled, storage))
+        let single_2d = d.mipmap_level_count == 1
+            && d.array_length == 1
+            && d.depth == 1
+            && shape.view_type == vk::ImageViewType::TYPE_2D;
+        let (sampled, storage, sampled_is_attachment) =
+            unsafe { self.views(core, image, shape, plan, usage, defer_storage, single_2d) }?;
+        Ok((
+            image,
+            backing,
+            requirements.size,
+            sampled,
+            storage,
+            sampled_is_attachment,
+        ))
     }
 
     /// Makes `image`'s views of `plan`: its sampled view, where it has one and the image's
@@ -6648,11 +6717,22 @@ impl Made {
         plan: &Plan,
         usage: vk::ImageUsageFlags,
         defer_storage: bool,
-    ) -> Result<(Option<vk::ImageView>, Option<vk::ImageView>), Error> {
+        single_2d: bool,
+    ) -> Result<(Option<vk::ImageView>, Option<vk::ImageView>, bool), Error> {
         let own = plan.own_views(usage);
-        let mut view = |view_type, (format, own), components, aspect| {
+        let mut view = |view_type, (format, own), components, aspect, explicit_single: bool| {
             // SAFETY: the caller's contract.
-            let range = whole(aspect);
+            let range = if explicit_single {
+                vk::ImageSubresourceRange {
+                    aspect_mask: aspect,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                }
+            } else {
+                whole(aspect)
+            };
             let view =
                 unsafe { image_view(core, image, view_type, format, components, range, own) }?;
             self.views.push(view);
@@ -6660,10 +6740,27 @@ impl Made {
         };
         let sampled = match plan.sampled {
             Some((components, aspect)) if usage.contains(vk::ImageUsageFlags::SAMPLED) => Some(
-                view(shape.view_type, (plan.format, own), components, aspect)?,
+                view(
+                    shape.view_type,
+                    (plan.format, own),
+                    normalize_component_mapping(components),
+                    aspect,
+                    single_2d,
+                )?,
             ),
             _ => None,
         };
+        let sampled_is_attachment = sampled.is_some()
+            && single_2d
+            && own.is_none()
+            && plan.attachment_word.is_none()
+            && plan.aspects == vk::ImageAspectFlags::COLOR
+            && matches!(
+                plan.sampled,
+                Some((components, aspect))
+                    if is_identity_component_mapping(components) && aspect == plan.aspects
+            )
+            && usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT);
         // A texture written through its storage alias has no storage view here: its alias's views
         // are the run of level elements a slot reads (`TextureObject::hold_levels`).
         let storage = match (!defer_storage && plan.storage).then_some((plan.format, own)) {
@@ -6672,10 +6769,11 @@ impl Made {
                 format,
                 vk::ComponentMapping::default(),
                 vk::ImageAspectFlags::COLOR,
+                false,
             )?),
             None => None,
         };
-        Ok((sampled, storage))
+        Ok((sampled, storage, sampled_is_attachment))
     }
 
     /// Destroys what was made, the allocation's gauge falling with it.
@@ -8658,6 +8756,27 @@ pub(crate) trait TextureObject {
             .then_some(AttachmentReadCause::NoShadowView)
     }
 
+    /// Whether the underlying image was previously moved into the feedback layout (P3-1).
+    fn feedback_hint(&self) -> bool {
+        self.object()
+            .image_of()
+            .is_some_and(|image| image.feedback_hint())
+    }
+
+    /// Marks the underlying image as previously moved into the feedback layout (P3-1).
+    fn set_feedback_hint(&self) {
+        if let Some(image) = self.object().image_of() {
+            image.set_feedback_hint();
+        }
+    }
+
+    /// Whether the underlying image has (or can lazily create) a storage `VkImageView`.
+    fn has_storage(&self) -> bool {
+        self.object()
+            .image_of()
+            .is_some_and(|image| image.has_storage())
+    }
+
     /// Whether a draw reads an attachment of its own pass through it in the feedback layout
     /// ([`Image`]'s `looped`), where its image has the feedback usage; else through its view of
     /// the image's shadow.
@@ -9003,7 +9122,7 @@ pub(crate) trait TextureObject {
             None => {
                 // SAFETY: the device is live, and the texture's plan checked the image's usage
                 // against its image format query for the shape (`Plan::resolves`).
-                let (image, backing, bytes, _, _) =
+                let (image, backing, bytes, _, _, _) =
                     unsafe { make(core, d, shape, plan, Bind::Pooled) }
                         .map_err(|unmade| unmade.error(d))?;
                 core.counters.rise(Gauge::ResolveImages);
@@ -9101,8 +9220,9 @@ pub(crate) trait TextureObject {
             }));
         }
         // SAFETY: the device is live, and the plan was checked against its image format query.
-        let (image, backing, bytes, _, _) = unsafe { make(core, &d, &shape, &plan, Bind::Pooled) }
-            .map_err(|unmade| unmade.error(&d))?;
+        let (image, backing, bytes, _, _, _) =
+            unsafe { make(core, &d, &shape, &plan, Bind::Pooled) }
+                .map_err(|unmade| unmade.error(&d))?;
         core.counters.rise(Gauge::PlaneStandIns);
         core.counters.rise_by(Gauge::PlaneStandInBytes, bytes);
         let mut stand_in = StandIn {
@@ -9235,6 +9355,39 @@ pub(crate) trait TextureObject {
             _ => usage,
         };
         let format = word.map_or(self.object().format, |word| word.word_format().into());
+        // P2-A / Inv 119 P0: Reuse the root image's sampled `VkImageView` directly for single-mip,
+        // single-layer 2D color render targets when feedback-loop dynamic rendering is active and
+        // no restricted view usage/word format applies (zero vkCreateImageView & zero mutex lock).
+        if self.object().core.feedback_loop
+            && self.object().view.is_none()
+            && word.is_none()
+            && usage.is_none()
+            && level == 0
+            && slice == 0
+            && plane.is_none()
+            && layers == 1
+            && image.sampled_is_attachment
+        {
+            if let Some(view) = image.sampled {
+                return Ok(Attachment {
+                    view,
+                    held: None,
+                    image: image.image,
+                    level: level_in_image,
+                    layer,
+                    layers,
+                    volume: false,
+                    aspects: image.aspects,
+                    home: image.home,
+                    extent: [(d.width >> level).max(1), (d.height >> level).max(1)],
+                    format,
+                    word,
+                    samples: vk::SampleCountFlags::from_raw(d.sample_count),
+                    linear: image.stand_ins.is_some(),
+                    view_usage: image.made_usage,
+                });
+            }
+        }
         let mut kept = lock(&self.object().attachments);
         let take = kept.takes;
         kept.takes += 1;
@@ -11528,9 +11681,22 @@ impl Device {
         let mut views = Made::default();
         // SAFETY: the image is the device's and bound, of the plan's format or mutable with it
         // listed, with the plan's usage and more, which the plan's format's features hold.
-        let made_views =
-            unsafe { views.views(core, made.image, &shape, &plan, made.usage, false) };
-        let (sampled, storage) = match made_views {
+        let single_2d = d.mipmap_level_count == 1
+            && d.array_length == 1
+            && d.depth == 1
+            && shape.view_type == vk::ImageViewType::TYPE_2D;
+        let made_views = unsafe {
+            views.views(
+                core,
+                made.image,
+                &shape,
+                &plan,
+                made.usage,
+                false,
+                single_2d,
+            )
+        };
+        let (sampled, storage, sampled_is_attachment) = match made_views {
             Ok(made_views) => made_views,
             Err(error) => {
                 // SAFETY: nothing else holds the views; `views` holds no image. Nothing uses the
@@ -11568,6 +11734,7 @@ impl Device {
             backing: made.backing,
             bytes: made.bytes,
             sampled,
+            sampled_is_attachment,
             storage: Mutex::new(storage),
             storage_spec: None,
             pool_key: None,
@@ -11584,6 +11751,7 @@ impl Device {
             cube: false,
             stand_ins: made.linear_attachment.then(Box::default),
             first: vk::ImageLayout::UNDEFINED,
+            feedback_hint: AtomicBool::new(false),
             // A Direct3D 11 plane owes no move: each acquire takes it from the general layout
             // (`Image::handed`). An exported one's is its making's (`Image::making_move`).
             homed: AtomicBool::new(general),

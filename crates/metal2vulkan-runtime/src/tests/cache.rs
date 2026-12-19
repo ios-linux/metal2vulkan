@@ -765,7 +765,7 @@ fn a_torn_file_is_a_miss_and_is_removed() {
 #[test]
 fn a_variant_refusal_is_read_back_in_one_lookup_of_its_file() {
     let scratch = Scratch::new("store-refused");
-    let caches = Caches::new(Some(&scratch.0), 1000, &Counters::new());
+    let caches = Caches::new(Some(&scratch.0), 1000, &Counters::new(), false);
     let writer = Store::open(scratch.0.clone(), 1000, Counters::new(), Versions::BUILT);
     let store = caches.store_for_test().expect("a store");
     let opens = || store.file_opens.load(Relaxed);

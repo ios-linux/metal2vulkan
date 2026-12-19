@@ -164,6 +164,9 @@ pub(crate) const DEFAULT_CAP: u64 = 128 << 20;
 /// recorded session's 448 pipelines, against 1.5-11.1 MB on NVIDIA's, RADV's and ANV's drivers for
 /// those.
 pub(crate) const PIPELINE_CACHE_BOUND: u64 = 256 << 20;
+/// Compact `VkPipelineCache` cap (128 MiB) when `DeviceOptions::compact_idle_memory` is enabled
+/// on CPU Vulkan ICDs such as Mesa Lavapipe.
+pub(crate) const COMPACT_PIPELINE_CACHE_BOUND: u64 = 128 << 20;
 /// How long pipeline creation stays quiet, no creation running and none ending, before the
 /// reaper looks at the cache: 20 ms, in nanoseconds of [`host_time`].
 const QUIET_NANOS: u64 = 20_000_000;
@@ -1366,7 +1369,17 @@ unsafe fn data_size(device: &ash::Device, cache: vk::PipelineCache) -> u64 {
 impl Caches {
     /// A device's caches, in `dir` where there is one, the lowerings at most `cap` bytes; its
     /// removal thread counts in `counters`' thread gauge.
-    pub(crate) fn new(dir: Option<&Path>, cap: u64, counters: &Counters) -> Caches {
+    pub(crate) fn new(
+        dir: Option<&Path>,
+        cap: u64,
+        counters: &Counters,
+        compact_idle_memory: bool,
+    ) -> Caches {
+        let bound = if compact_idle_memory {
+            COMPACT_PIPELINE_CACHE_BOUND
+        } else {
+            PIPELINE_CACHE_BOUND
+        };
         Caches {
             store: dir
                 .map(|dir| Store::open(dir.to_owned(), cap, counters.clone(), Versions::BUILT)),
@@ -1385,7 +1398,7 @@ impl Caches {
             creating: AtomicUsize::new(0),
             created: AtomicU64::new(0),
             grown: AtomicBool::new(false),
-            bound: AtomicU64::new(PIPELINE_CACHE_BOUND),
+            bound: AtomicU64::new(bound),
             pending: Mutex::new(Pending::new(PENDING_BYTES)),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             writes_stalled: AtomicBool::new(false),

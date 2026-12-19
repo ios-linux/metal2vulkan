@@ -74,17 +74,22 @@ pub(crate) struct PooledTexture {
     pub(crate) backing: Backing,
     pub(crate) bytes: u64,
     pub(crate) views: [Option<vk::ImageView>; 2],
+    pub(crate) sampled_is_attachment: bool,
+    pub(crate) feedback_hint: bool,
     parked_at: u64,
 }
 
 impl PooledTexture {
     /// Packages retired raw handles for deferred pooling via [`Free::RecyclableTexture`].
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         key: TexturePoolKey,
         image: vk::Image,
         backing: Backing,
         bytes: u64,
         views: [Option<vk::ImageView>; 2],
+        sampled_is_attachment: bool,
+        feedback_hint: bool,
     ) -> Self {
         Self {
             key,
@@ -92,26 +97,36 @@ impl PooledTexture {
             backing,
             bytes,
             views,
+            sampled_is_attachment,
+            feedback_hint,
             parked_at: 0,
         }
     }
 
-    /// Converts a pooled entry into the `Objects` tuple expected by texture creation.
+    /// Converts a pooled entry into the `(Objects, feedback_hint)` pair expected by texture creation.
     pub(crate) fn into_objects(
         self,
     ) -> (
-        vk::Image,
-        Backing,
-        u64,
-        Option<vk::ImageView>,
-        Option<vk::ImageView>,
+        (
+            vk::Image,
+            Backing,
+            u64,
+            Option<vk::ImageView>,
+            Option<vk::ImageView>,
+            bool,
+        ),
+        bool,
     ) {
         (
-            self.image,
-            self.backing,
-            self.bytes,
-            self.views[0],
-            self.views[1],
+            (
+                self.image,
+                self.backing,
+                self.bytes,
+                self.views[0],
+                self.views[1],
+                self.sampled_is_attachment,
+            ),
+            self.feedback_hint,
         )
     }
 
@@ -334,6 +349,8 @@ mod tests {
             Backing::InBlock,
             bytes,
             [Some(vk::ImageView::from_raw(id + 1000)), None],
+            true,
+            false,
         )
     }
 

@@ -252,6 +252,12 @@ pub(crate) struct Work {
     /// once, held weakly: the next group to go takes those copies ([`WorkState::close`]). A
     /// texture's release adds without the work lock, which its drop may run under.
     owed: Mutex<Vec<Weak<BufferInner>>>,
+    /// Maximum staging regions allocated concurrently (`COMPACT_REGIONS` = 2 when
+    /// `DeviceOptions::compact_idle_memory` is enabled on CPU Vulkan ICDs; `REGIONS` = 4 otherwise).
+    max_regions: usize,
+    /// When true, empty extra staging regions (`slot > 0`) retire after `IDLE_AGE_NANOS` (250 ms)
+    /// instead of `QUIET_NANOS` (1 s).
+    compact_idle: bool,
     /// For the device tests: a commit began its count of the wait for the work lock.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) counting: AtomicBool,
@@ -1057,12 +1063,21 @@ enum Step {
     Goes(usize),
 }
 
+/// Compact staging region cap (32 MiB = 2 × 16 MiB) when `DeviceOptions::compact_idle_memory` is
+/// enabled on CPU Vulkan ICDs such as Mesa Lavapipe.
+const COMPACT_REGIONS: usize = 2;
+
 impl Work {
-    pub(crate) fn new(group_run_nanos: u64) -> Work {
+    pub(crate) fn new(group_run_nanos: u64, compact_idle_memory: bool) -> Work {
         let group_run_limit = if group_run_nanos == 0 {
             GROUP_RUN
         } else {
             group_run_nanos
+        };
+        let max_regions = if compact_idle_memory {
+            COMPACT_REGIONS
+        } else {
+            REGIONS
         };
         Work {
             state: Mutex::new(WorkState {
@@ -1110,6 +1125,8 @@ impl Work {
             wake_at: AtomicU64::new(u64::MAX),
             released: AtomicU64::new(0),
             owed: Mutex::new(Vec::new()),
+            max_regions,
+            compact_idle: compact_idle_memory,
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             counting: AtomicBool::new(false),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -1574,8 +1591,11 @@ impl Work {
                     });
                 }
             }
-            // No room: a region more, in the first free slot.
-            if staging.regions.iter().any(Option::is_none) {
+            // No room: a region more, in the first free slot within the active cap.
+            if staging.regions[..self.max_regions]
+                .iter()
+                .any(Option::is_none)
+            {
                 staging = self.make_region(core, staging)?;
                 continue;
             }
@@ -1702,7 +1722,9 @@ impl Work {
         // Only a make fills a slot, one at a time, and the caller found one free.
         match (
             staging.closed,
-            staging.regions.iter().position(Option::is_none),
+            staging.regions[..self.max_regions]
+                .iter()
+                .position(Option::is_none),
         ) {
             (false, Some(slot)) => {
                 staging.regions[slot] = Some(made);
@@ -1773,8 +1795,12 @@ impl Work {
             }
             let due = match pass {
                 Pass::At(now) => {
-                    let due =
-                        (region.empty_since.get_or_insert(now.at)).saturating_add(QUIET_NANOS);
+                    let age = if self.compact_idle && slot > 0 {
+                        crate::memory::IDLE_AGE_NANOS
+                    } else {
+                        QUIET_NANOS
+                    };
+                    let due = (region.empty_since.get_or_insert(now.at)).saturating_add(age);
                     match now.at < due {
                         true => Due::At(due),
                         false => Due::Now,

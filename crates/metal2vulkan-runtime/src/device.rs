@@ -1144,6 +1144,7 @@ impl Device {
             options.pipeline_cache_dir.as_deref(),
             (options.pipeline_cache_cap).unwrap_or(cache::DEFAULT_CAP),
             &counters,
+            options.compact_idle_memory,
         );
         // The translator's window: the device's `maxPushConstantsSize` up to 256 bytes.
         let window = translator.profile().push_window();
@@ -1316,7 +1317,7 @@ impl Device {
             })
             .fold(0, |bits, (index, _)| bits | 1 << index);
 
-        let work = Work::new(options.group_run_nanos);
+        let work = Work::new(options.group_run_nanos, options.compact_idle_memory);
         let alignment = memory::buffer_alignment(&device);
         let pool = Pool::new(
             options.block_mappings,

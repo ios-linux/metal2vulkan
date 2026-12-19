@@ -1306,7 +1306,7 @@ impl CommandBuffer {
         // nothing uses the borrow after that, and a refused descriptor drops it with no use.
         let core = unsafe { Uncounted::of(building.device.core()) };
         match begin(&mut building, &core, descriptor) {
-            Ok((pass, command, visibility)) => {
+            Ok((pass, command, visibility, pre_moved)) => {
                 let [width, height] = pass.area;
                 let raster = Raster {
                     positions: pass.positions.is_some(),
@@ -1366,7 +1366,7 @@ impl CommandBuffer {
                     begun: false,
                     took_back: false,
                     owed: false,
-                    moved: Vec::new(),
+                    moved: pre_moved,
                     shadowed: Vec::new(),
                     shadow_slots: Vec::new(),
                     in_place: InPlace::default(),
@@ -1409,7 +1409,7 @@ fn begin(
     building: &mut Building,
     core: &Arc<Core>,
     descriptor: &RenderPassDescriptor,
-) -> Result<(Pass, vk::CommandBuffer, Option<Lent<Buffer>>), Error> {
+) -> Result<(Pass, vk::CommandBuffer, Option<Lent<Buffer>>, Vec<Moved>), Error> {
     let mut pass = Pass::check(core, descriptor)?;
     // Make the image of floats, pipelines and parameter blocks before recording commands.
     // A pass may mix 4:4:4 and 4:2:0. Each load reads the planes through their index and
@@ -1470,6 +1470,58 @@ fn begin(
     // Without the loop, the pass renders through render pass objects (`crate::render_pass`).
     if !core.feedback_loop {
         pass.objects = Some(crate::render_pass::begun(core, &pass)?);
+    }
+    // P3-1: Single-mip, single-layer 2D non-storage color render targets previously moved into the
+    // feedback layout (`Image::feedback_hint`) begin directly in
+    // `ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT` so the first feedback draw in subsequent passes needs
+    // no mid-pass `vkCmdEndRendering` + `ALL_COMMANDS` barrier + `vkCmdBeginRendering(LOAD)`.
+    let mut pre_moved = Vec::new();
+    if core.feedback_loop
+        && pass
+            .colors
+            .iter()
+            .flatten()
+            .any(|t| t.texture.feedback_hint())
+    {
+        let looped = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
+        let mut eligible = [0u32; 8];
+        let mut eligible_len = 0usize;
+        for t in pass.colors.iter().flatten() {
+            let hazard = t.texture.hazard_id();
+            let ok = t.stand_in.is_none()
+                && t.ycbcr.is_none()
+                && t.texture.looped()
+                && t.texture.feedback_hint()
+                && !t.texture.has_storage()
+                && t.texture.is_single_2d()
+                && t.attachment.home != looped
+                && pass
+                    .targets()
+                    .filter(|other| other.texture.hazard_id() == hazard)
+                    .count()
+                    == 1
+                && (!pass.resolving
+                    || !pass
+                        .resolves()
+                        .any(|r| r.texture.hazard_id() == hazard));
+            if ok && eligible_len < eligible.len() {
+                eligible[eligible_len] = hazard;
+                eligible_len += 1;
+            }
+        }
+        let eligible = &eligible[..eligible_len];
+        for t in pass.colors.iter_mut().flatten() {
+            let hazard = t.texture.hazard_id();
+            if eligible.contains(&hazard) {
+                t.layout = looped;
+                pre_moved.push(Moved {
+                    hazard,
+                    image: t.attachment.image,
+                    whole: t.texture.whole(),
+                    home: t.attachment.home,
+                });
+            }
+        }
     }
     // P3-3: Identify un-homed single-mip/single-layer 2D textures not yet kept by any earlier
     // encoder in this command buffer whose first use here is a full-extent `CLEAR` or `DONT_CARE`
@@ -1816,7 +1868,7 @@ fn begin(
             building.count(Metric::OtherBarriers);
         }
     }
-    Ok((pass, command, visibility))
+    Ok((pass, command, visibility, pre_moved))
 }
 
 /// Before the end of a rendering the encoder began: the attachment feedback loop's enable set to
@@ -3632,6 +3684,7 @@ impl RenderCommandEncoder {
         for t in self.pass.colors.iter_mut().flatten() {
             if (moves.iter()).any(|m| m.moved.hazard == t.texture.hazard_id()) {
                 t.layout = looped;
+                t.texture.set_feedback_hint();
             }
         }
         // A read declaration that covers an attachment now held out of its home layout.
@@ -6845,7 +6898,7 @@ impl RenderCommandEncoder {
             };
             let word = u32::from_le_bytes(bytes[at..at + 4].try_into().expect("a word"));
             match value {
-                FieldValue::TextureId(slot) => {
+                FieldValue::TextureId(slot) if !draws.queried.contains(&(table, slot)) => {
                     (self.tables[table].texture(slot)).is_some_and(|texture| second(texture, word))
                 }
                 FieldValue::FetchedColor(color) => (self.pass.colors.get(color as usize))
